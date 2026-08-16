@@ -267,8 +267,18 @@ impl Sidebar {
             .truncate()
             .child(row.title.clone());
 
-        let row_el = div()
+        // The hover tint lives on an absolute underlay child (remounted at
+        // hover start so the fade replays; it vanishes instantly on leave).
+        // It must NOT wrap the row itself: a click only lands if mouse-down
+        // and mouse-up hit the same element, and hover often flips between
+        // the two (first click into an inactive window, list re-rendered
+        // under a stationary cursor) — rewrapping the row mid-click would
+        // remount it and silently swallow the open/delete click.
+        let hover_bg = tokens.hairline.opacity(0.35);
+
+        div()
             .id(row.id.clone())
+            .relative()
             .flex_none()
             .h(px(ROW_H))
             .mx(px(ROW_MARGIN_X))
@@ -293,23 +303,22 @@ impl Sidebar {
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 cx.emit(SidebarEvent::Open(open_id.to_string()));
             }))
-            .child(title)
-            .child(right_slot);
-
-        if hovered && !selected {
-            // Remounted at hover start, fading the tint in over FADE; the
-            // tint vanishes instantly on leave.
-            let hover_bg = tokens.hairline.opacity(0.35);
-            row_el
-                .with_animation(
-                    row.hover_anim_id.clone(),
-                    Animation::new(motion::FADE).with_easing(motion::ease_out_quint),
-                    move |el, delta| el.bg(hover_bg.opacity(delta)),
+            .when(hovered && !selected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(layout::RADIUS_SM))
+                        .with_animation(
+                            row.hover_anim_id.clone(),
+                            Animation::new(motion::FADE).with_easing(motion::ease_out_quint),
+                            move |el, delta| el.bg(hover_bg.opacity(delta)),
+                        ),
                 )
-                .into_any_element()
-        } else {
-            row_el.into_any_element()
-        }
+            })
+            .child(title)
+            .child(right_slot)
+            .into_any_element()
     }
 
     /// The footer: a single full-width Settings row, styled like an entry so

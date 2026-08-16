@@ -1461,7 +1461,15 @@ impl Editor {
             self.edit_replace(range, "", cx);
             return;
         }
-        let start = self.doc.prev_word(range.start);
+        // One press never crosses a line break: mid-line it deletes back to
+        // a word start (clamped to this line), while at a hard line start it
+        // deletes the break itself, joining with the line above.
+        let line = self.doc.paragraph_range_at(range.start);
+        let start = if range.start == line.start {
+            self.doc.prev_grapheme(range.start)
+        } else {
+            self.doc.prev_word(range.start).max(line.start)
+        };
         if start < range.start {
             self.doc.break_undo_group();
             self.edit_replace(start..range.start, "", cx);
@@ -1479,10 +1487,17 @@ impl Editor {
             self.edit_replace(range, "", cx);
             return;
         }
+        // Already at the row start there is nothing left on the line, so
+        // delete the break before it instead, joining with the line above.
         let row = self.visual_row(range.start);
-        if row.start < range.start {
+        let start = if row.start < range.start {
+            row.start
+        } else {
+            self.doc.prev_grapheme(range.start)
+        };
+        if start < range.start {
             self.doc.break_undo_group();
-            self.edit_replace(row.start..range.start, "", cx);
+            self.edit_replace(start..range.start, "", cx);
         }
     }
 
