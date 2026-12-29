@@ -54,7 +54,20 @@ if (film) {
     else audio.pause()
   }
 
+  // Pages serves the whole track even for range requests. A local blob lets
+  // browsers seek precisely instead of jumping back to the start.
+  async function prepareTrack() {
+    if (!/^https?:/.test(audio.src)) return
+    try {
+      const response = await fetch(audio.src)
+      if (response.ok) audio.src = URL.createObjectURL(await response.blob())
+    } catch {
+      // Leave the original URL available for direct playback.
+    }
+  }
+
   const assets = Promise.all([
+    prepareTrack(),
     photo.decode(),
     document.fonts.load('600 57px Literata'),
     document.fonts.load('31px Literata'),
