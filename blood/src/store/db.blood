@@ -1,0 +1,115 @@
+/// The notes database: the same file, tables and settings the Rust app used.
+namespace daisynotes.store
+
+pub extern service Sql {
+    fn open(path: [u8]) -> u64 = "daisy_db_open"
+    fn close(db: u64) = "daisy_db_close"
+    fn prepare(db: u64, sql: [u8]) -> u64 = "daisy_db_prepare"
+    fn bind_text(st: u64, i: u32, v: [u8]) -> u32 = "daisy_db_bind_text"
+    fn bind_blob(st: u64, i: u32, v: [u8]) -> u32 = "daisy_db_bind_blob"
+    fn bind_int(st: u64, i: u32, v: i64) -> u32 = "daisy_db_bind_int"
+    fn step(st: u64) -> u32 = "daisy_db_step"
+    fn int(st: u64, col: u32) -> i64 = "daisy_db_int"
+    fn bytes(st: u64, col: u32, mut out: [u8]) -> u64 = "daisy_db_bytes"
+    fn finish(st: u64) = "daisy_db_finish"
+    fn changes(db: u64) -> u64 = "daisy_db_changes"
+}
+
+@derive(Copy, Eq, Show) pub enum Error { Unopened, Failed, Newer }
+
+@derive(Copy) pub struct Store { priv db: u64 }
+
+pub enum Arg { Text(str), Int(i64), Blob(Vec<u8>) }
+
+pub enum Cell { Text(str), Int(i64), Blob(Vec<u8>) }
+
+/// One result row, copied out of SQLite.
+pub struct Row { cells: Vec<Cell> }
+
+pub fn Row.int(r: Row, i: u64) -> i64 { match r.cells[i] { .Int(n) => n, _ => 0 } }
+pub fn Row.text(r: Row, i: u64) -> str { match r.cells[i] { .Text(t) => t.clone(), _ => "" } }
+pub fn Row.blob(r: Row, i: u64) -> Vec<u8> { match r.cells[i] { .Blob(b) => b.clone(), _ => [] } }
+
+priv fn column(st: u64, i: u64, kind: u8) -> Cell needs { Sql } {
+    let col = i.to_u32()
+    if kind == 'i' { return .Int(Sql.int(st, col)) }
+    let probe: Vec<u8> = []
+    let n = Sql.bytes(st, col, mut probe)
+    let out = Vec.filled<u8>(n, 0)
+    let _ = Sql.bytes(st, col, mut out)
+    if kind == 'b' { .Blob(move out) } else { .Text((move out).into_str_lossy()) }
+}
+
+/// Run one statement. `shape` names each column: `t` text, `i` integer, `b` bytes.
+pub fn Store.query(s: Store, sql: str, args: [Arg], shape: str) -> Vec<Row> needs { Sql } fails { Error } {
+    let st = Sql.prepare(s.db, sql)
+    if st == 0 { fail Error.Failed }
+    defer Sql.finish(st)
+    for i in 0..args.len() {
+        let at = (i + 1).to_u32()
+        let ok = match args[i] {
+            .Text(t) => Sql.bind_text(st, at, t)
+            .Int(n) => Sql.bind_int(st, at, n)
+            .Blob(b) => Sql.bind_blob(st, at, b)
+        }
+        if ok == 0 { fail Error.Failed }
+    }
+    let rows: Vec<Row> = []
+    while true {
+        match Sql.step(st) {
+            0 => return rows
+            1 => {
+                let cells: Vec<Cell> = []
+                for i in 0..shape.len() { cells.push(column(st, i, shape.byte(i))) }
+                rows.push(Row { cells: move cells })
+            }
+            _ => fail Error.Failed
+        }
+    }
+    rows
+}
+
+pub fn Store.exec(s: Store, sql: str, args: [Arg]) needs { Sql } fails { Error } { let _ = s.query(sql, args, "")? }
+
+/// Run `sql` statements together: all of them, or none.
+fn Store.begin(s: Store) needs { Sql } fails { Error } { s.exec("BEGIN IMMEDIATE", [])? }
+fn Store.rollback(s: Store) needs { Sql } { s.exec("ROLLBACK", []) catch { Error.Unopened | Error.Failed | Error.Newer => () } }
+
+const SCHEMA_1: [str; 6] = [
+    "CREATE TABLE entries (id TEXT PRIMARY KEY, title TEXT NOT NULL, preview TEXT NOT NULL, created_at INTEGER NOT NULL, touched_at INTEGER NOT NULL, deleted_at INTEGER, rev INTEGER NOT NULL DEFAULT 0, synced_rev INTEGER NOT NULL DEFAULT -1)",
+    "CREATE INDEX idx_entries_touched_at ON entries(touched_at DESC)",
+    "CREATE TABLE bodies (entry_id TEXT PRIMARY KEY REFERENCES entries(id), doc TEXT NOT NULL, plain TEXT NOT NULL)",
+    "CREATE TABLE agent_notes (entry_id TEXT PRIMARY KEY, notes TEXT NOT NULL)",
+    "CREATE TABLE dismissed (entry_id TEXT NOT NULL, digest TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (entry_id, digest))",
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+]
+const SCHEMA_2: str = "CREATE TABLE blobs (id INTEGER PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL)"
+
+/// Open the database at `path`, creating its tables on first use. A file from a newer app is
+/// left untouched.
+pub fn Store.open(path: str) -> Store needs { Sql } fails { Error } {
+    let db = Sql.open(path)
+    if db == 0 { fail Error.Unopened }
+    let s = Store { db }
+    let ready = false
+    defer { if !ready { Sql.close(db) } }
+    s.exec("PRAGMA synchronous=NORMAL", [])?
+    s.exec("PRAGMA foreign_keys=ON", [])?
+    let version = s.query("PRAGMA user_version", [], "i")?[0].int(0)
+    if version > 2 { fail Error.Newer }
+    let _ = s.query("PRAGMA journal_mode=WAL", [], "t")?
+    if version < 2 {
+        s.begin()?
+        let done = false
+        defer { if !done { s.rollback() } }
+        if version < 1 { for ddl in SCHEMA_1 { s.exec(ddl, [])? } }
+        s.exec(SCHEMA_2, [])?
+        s.exec("PRAGMA user_version=2", [])?
+        s.exec("COMMIT", [])?
+        done = true
+    }
+    ready = true
+    s
+}
+
+pub fn Store.close(s: Store) needs { Sql } { Sql.close(s.db) }

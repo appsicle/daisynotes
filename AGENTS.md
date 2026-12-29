@@ -17,20 +17,6 @@ If asked to "release", "notarize", or "ship", do it locally with
 `scripts/release.sh`. Do not try to make CI notarize unless explicitly asked to
 wire up signing secrets (the steps are in RELEASE.md).
 
-## Naming: do not "fix" the muse references
+## Everything else
 
-The product is **Daisy Notes**; the in-app companion is still **"the muse."**
-Symbols like `muse_flow`, `tokens.muse`, `MuseNow`, `muse_muted`, and the
-`"You are Muse."` system prompt are intentional and must stay. Only the brand
-was renamed from Muse → Daisy Notes — leave the companion concept alone.
-
-## Build & test
-
-```sh
-cargo test                          # full suite
-cargo clippy --workspace --all-targets
-```
-
-Crate package names are `daisynotes-*`; the binary is `daisynotes`. Theme colors
-(accent is light blue `#1E90FF`, light mode default) live in `crates/theme` —
-nothing reads hex literals elsewhere.
+Build, test and naming rules are in **CLAUDE.md**.

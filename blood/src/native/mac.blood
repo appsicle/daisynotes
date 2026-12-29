@@ -1,0 +1,57 @@
+/// The macOS bridge in mac.m and web.m.
+namespace daisynotes.native
+
+pub extern service Mac {
+    fn search(kind: u32, query: [u8], keyed: u32) = "daisy_search"
+    fn preview(kind: u32, url: [u8], image: [u8]) = "daisy_preview"
+    fn exa_exists() -> u32 = "daisy_exa_exists"
+    fn exa_write(key: [u8]) -> u32 = "daisy_exa_write"
+    fn host(host: u64) = "daisy_host"
+    fn inbox_peek() -> u64 = "daisy_inbox_peek"
+    fn inbox_take(mut out: [u8]) -> u64 = "daisy_inbox_take"
+    fn clip_write(text: [u8], json: [u8], runs: [u32]) = "daisy_clip_write"
+    fn clip_read(kind: u32, mut out: [u8]) -> u64 = "daisy_clip_read"
+    fn picture(bytes: [u8], max: u32, mut out: [u8]) -> u64 = "daisy_picture"
+    fn menu_add(menu: [u8], title: [u8], key: [u8], command: u32) = "daisy_menu_add"
+    fn menu_next() -> u32 = "daisy_menu_next"
+    fn save_as(name: [u8], data: [u8]) -> u32 = "daisy_save_as"
+    fn resources(mut out: [u8]) -> u64 = "daisy_resources"
+    fn open_url(url: [u8]) = "daisy_open_url"
+    fn reduce_motion() -> u32 = "daisy_reduce_motion"
+    fn system_dark() -> u32 = "daisy_system_dark"
+    fn updates_start() = "daisy_updates_start"
+    fn updates_check() -> u32 = "daisy_updates_check"
+    fn leave(code: u32) = "daisy_leave"
+
+}
+
+pub fn clip(kind: u32) -> Vec<u8> needs { Mac } {
+    let probe: Vec<u8> = []
+    let n = Mac.clip_read(kind, mut probe)
+    let out = Vec.filled<u8>(n, 0)
+    // Another app may have changed the pasteboard in between.
+    if Mac.clip_read(kind, mut out) != n { return [] }
+    out
+}
+
+pub fn resources() -> str needs { Mac } {
+    let out = Vec.filled<u8>(4096, 0)
+    let n = Mac.resources(mut out)
+    if n > 4096 { return "" }
+    out.truncate(n)
+    (move out).into_str_lossy()
+}
+
+pub struct Picture { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
+
+pub fn picture(bytes: Vec<u8>, max: u32) -> Option<Picture> needs { Mac } {
+    if bytes.is_empty() { return .None }
+    let probe: Vec<u8> = []
+    let size = Mac.picture(bytes, max, mut probe)
+    let w = size >> 32
+    let h = size & 0xffff_ffff
+    if w == 0 || h == 0 || w > max.to_u64() || h > max.to_u64() { return .None }
+    let rgba = Vec.filled<u8>(w * h * 4, 0)
+    let _ = Mac.picture(bytes, max, mut rgba)
+    .Some(Picture { w: w.to_u32(), h: h.to_u32(), rgba: move rgba })
+}

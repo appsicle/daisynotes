@@ -1,0 +1,129 @@
+/// Notes, settings and pictures, over `Store`.
+namespace daisynotes.store
+
+pub struct Entry {
+    pub id: str
+    pub title: str
+    pub preview: str
+    pub created_ms: i64
+    pub touched_ms: i64
+    /// Length of the text in characters.
+    pub size: i64
+}
+
+priv fn entries(rows: Vec<Row>) -> Vec<Entry> {
+    rows.map { r => Entry { id: r.text(0), title: r.text(1), preview: r.text(2), created_ms: r.int(3), touched_ms: r.int(4), size: r.int(5) } }
+}
+
+// Sidebar order follows insertion. Saving and restoring a note keep its row.
+const LIVE: str = "SELECT id, title, preview, created_at, touched_at, length(plain) FROM entries LEFT JOIN bodies ON entry_id = id WHERE deleted_at IS NULL ORDER BY entries.rowid DESC"
+
+pub fn Store.entries(s: Store) -> Vec<Entry> needs { Sql } fails { Error } { entries(s.query(LIVE, [], "tttiii")?) }
+
+/// Live notes containing every word of `words`, most recent first.
+pub fn Store.search(s: Store, words: str) -> Vec<Entry> needs { Sql } fails { Error } {
+    let sql = "SELECT id, title, preview, created_at, touched_at, length(plain) FROM entries JOIN bodies ON entry_id = id WHERE deleted_at IS NULL"
+    let args: Vec<Arg> = []
+    let at: u64 = 0
+    while true {
+        let (a, b) = std.text.next_word(words, at)
+        if a >= words.len() { break }
+        args.push(.Text(words[a..b].clone()))
+        // LIKE ignores ASCII case. Its wildcards are escaped so % and _ mean themselves.
+        sql.push(" AND plain LIKE '%' || replace(replace(replace(?${args.len()}, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'")
+        at = b
+    }
+    sql.push(" ORDER BY touched_at DESC, id DESC LIMIT 200")
+    entries(s.query(sql, args, "tttiii")?)
+}
+
+pub fn Store.deleted(s: Store) -> Vec<Entry> needs { Sql } fails { Error } {
+    entries(s.query("SELECT id, title, preview, created_at, deleted_at, length(plain) FROM entries LEFT JOIN bodies ON entry_id = id WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC", [], "tttiii")?)
+}
+
+pub fn Store.load(s: Store, id: str) -> Option<str> needs { Sql } fails { Error } {
+    let rows = s.query("SELECT doc FROM bodies WHERE entry_id = ?1", [Arg.Text(id.clone())], "t")?
+    if rows.is_empty() { .None } else { .Some(rows[0].text(0)) }
+}
+
+/// Save a note's body and its row in the list together.
+pub fn Store.save(s: Store, id: str, d: daisynotes.core.Document, now_ms: i64) needs { Sql } fails { Error } {
+    s.begin()?
+    let done = false
+    defer { if !done { s.rollback() } }
+    s.exec(
+        "INSERT INTO entries (id, title, preview, created_at, touched_at) VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(id) DO UPDATE SET title = excluded.title, preview = excluded.preview, touched_at = excluded.touched_at, rev = rev + 1",
+        [Arg.Text(id.clone()), Arg.Text(d.title()), Arg.Text(d.preview()), Arg.Int(now_ms)],
+    )?
+    s.exec(
+        "INSERT INTO bodies (entry_id, doc, plain) VALUES (?1, ?2, ?3) ON CONFLICT(entry_id) DO UPDATE SET doc = excluded.doc, plain = excluded.plain",
+        [Arg.Text(id.clone()), Arg.Text(d.to_json()), Arg.Text(d.text.clone())],
+    )?
+    s.exec("COMMIT", [])?
+    done = true
+}
+
+/// Hide a note. Its words stay in the database until `purge`.
+pub fn Store.remove(s: Store, id: str, now_ms: i64) needs { Sql } fails { Error } {
+    s.exec("UPDATE entries SET deleted_at = ?2, rev = rev + 1 WHERE id = ?1 AND deleted_at IS NULL", [Arg.Text(id.clone()), Arg.Int(now_ms)])?
+}
+
+pub fn Store.restore(s: Store, id: str) needs { Sql } fails { Error } {
+    s.exec("UPDATE entries SET deleted_at = NULL, rev = rev + 1 WHERE id = ?1", [Arg.Text(id.clone())])?
+}
+
+/// Forget notes deleted before `cutoff_ms` for good.
+pub fn Store.purge(s: Store, cutoff_ms: i64) needs { Sql } fails { Error } {
+    s.begin()?
+    let done = false
+    defer { if !done { s.rollback() } }
+    let gone = "(SELECT id FROM entries WHERE deleted_at IS NOT NULL AND deleted_at < ?1)"
+    s.exec("DELETE FROM meta WHERE key IN (SELECT 'setting.pins.' || id FROM entries WHERE deleted_at IS NOT NULL AND deleted_at < ?1)", [Arg.Int(cutoff_ms)])?
+    for table in ["bodies", "agent_notes", "dismissed"] {
+        s.exec("DELETE FROM $table WHERE entry_id IN $gone", [Arg.Int(cutoff_ms)])?
+    }
+    s.exec("DELETE FROM entries WHERE deleted_at IS NOT NULL AND deleted_at < ?1", [Arg.Int(cutoff_ms)])?
+    s.exec("COMMIT", [])?
+    done = true
+}
+
+// Settings and window state.
+
+pub fn Store.meta(s: Store, key: str) -> Option<str> needs { Sql } {
+    let rows = s.query("SELECT value FROM meta WHERE key = ?1", [Arg.Text(key.clone())], "t") catch { Error.Unopened | Error.Failed | Error.Newer => return .None }
+    if rows.is_empty() { .None } else { .Some(rows[0].text(0)) }
+}
+pub fn Store.set_meta(s: Store, key: str, value: str) needs { Sql } fails { Error } {
+    s.exec("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [Arg.Text(key.clone()), Arg.Text(value.clone())])?
+}
+pub fn Store.setting(s: Store, key: str) -> str needs { Sql } { s.meta("setting.$key") ?? "" }
+pub fn Store.set_setting(s: Store, key: str, value: str) needs { Sql } fails { Error } { s.set_meta("setting.$key", value)? }
+
+// Pictures, by the hash of their bytes. SQLite has no unsigned integers, so ids wrap.
+
+pub fn Store.put_blob(s: Store, id: u64, mime: str, bytes: Vec<u8>) needs { Sql } fails { Error } {
+    s.exec("INSERT OR IGNORE INTO blobs (id, mime, bytes) VALUES (?1, ?2, ?3)", [Arg.Int(id.to_i64()), Arg.Text(mime.clone()), Arg.Blob(bytes.clone())])?
+}
+pub fn Store.blob(s: Store, id: u64) -> Option<Vec<u8>> needs { Sql } fails { Error } {
+    let rows = s.query("SELECT bytes FROM blobs WHERE id = ?1", [Arg.Int(id.to_i64())], "b")?
+    if rows.is_empty() { .None } else { .Some(rows[0].blob(0)) }
+}
+
+/// Copy the whole database to `path`, which must not exist yet.
+pub fn Store.back_up(s: Store, path: str) needs { Sql } fails { Error } { s.exec("VACUUM INTO ?1", [Arg.Text(path.clone())])? }
+
+/// A new note id: 48 bits of time and 80 random bits, sortable by age (a ULID).
+pub fn new_id(now_ms: u64, r: [u8; 10]) -> str {
+    let abc = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let out = ""
+    for i in 0..10u64 { out.push_byte(abc.byte((now_ms >> (45 - i * 5)) & 31)) }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..5u64 {
+        hi = (hi << 8) | r[i].to_u64()
+        lo = (lo << 8) | r[i + 5].to_u64()
+    }
+    for i in 0..8u64 { out.push_byte(abc.byte((hi >> (35 - i * 5)) & 31)) }
+    for i in 0..8u64 { out.push_byte(abc.byte((lo >> (35 - i * 5)) & 31)) }
+    out
+}

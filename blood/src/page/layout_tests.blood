@@ -1,0 +1,104 @@
+namespace daisynotes.page
+
+// With the even ruler, a 16 pt character is 8 points wide.
+
+fn doc(t: str) -> daisynotes.core.Document { daisynotes.core.Document.of(t.clone()) }
+fn sp(a: u64, b: u64) -> daisynotes.core.Span { daisynotes.core.Span { start: a, end: b } }
+fn lines(l: Layout, i: u64) -> Vec<(u64, u64)> { l.paras[i].lines.map { x => (x.start, x.end) } }
+
+test "words wrap and spaces hang" {
+    provide { Ruler.Even } {
+        let l = Layout {}
+        l.update(doc("aaa bbb ccc"), 56.0)
+        assert lines(l, 0) == [(0u64, 8u64), (8u64, 11u64)]
+        l.update(doc("aaaaaaaaaa"), 40.0)
+        assert lines(l, 0) == [(0u64, 5u64), (5u64, 10u64)]
+        l.update(doc("ab cdefghij"), 40.0)
+        assert lines(l, 0) == [(0u64, 3u64), (3u64, 8u64), (8u64, 11u64)]
+        l.update(doc(""), 40.0)
+        assert lines(l, 0) == [(0u64, 0u64)]
+        l.update(doc("日本語日本語日"), 40.0)
+        assert lines(l, 0) == [(0u64, 15u64), (15u64, 21u64)]
+    }
+}
+
+test "styles split a line and headings grow" {
+    provide { Ruler.Even } {
+        let d = doc("one two\nHead")
+        d.toggle(sp(4, 7), .Bold)
+        d.set_block(8, .Some(daisynotes.core.Block { kind: .Heading }))
+        let l = Layout {}
+        l.update(d, 400.0)
+        assert l.paras[0].lines[0].segs.len() == 2
+        assert l.paras[0].lines[0].segs[1].x == 32.0
+        assert l.paras[1].size > 25.0 && l.paras[1].y == l.paras[0].h
+    }
+}
+
+test "one keystroke lays out one paragraph" {
+    provide { Ruler.Even } {
+        let text = ""
+        for i in 0..300u64 { text.push("paragraph number $i with some words\n") }
+        let d = doc(text)
+        let l = Layout {}
+        l.update(d, 300.0)
+        assert l.shaped == 301
+        let _ = d.insert(5_000, "x")
+        l.update(d, 300.0)
+        assert l.shaped == 1
+        let _ = d.insert(5_000, "\n")
+        l.update(d, 300.0)
+        assert l.shaped == 2
+        d.delete(sp(20, 21))
+        l.update(d, 300.0)
+        assert l.shaped <= 1
+        l.update(d, 280.0)
+        assert l.shaped == l.paras.len()
+    }
+}
+
+test "numbers count per level and restart after a break" {
+    provide { Ruler.Even } {
+        let d = doc("a\nb\nc\nd\ne\nf")
+        let n = daisynotes.core.Block { kind: .Number }
+        d.set_block(0, .Some(n))
+        d.set_block(2, .Some(daisynotes.core.Block { indent: 1, ..n }))
+        d.set_block(4, .Some(daisynotes.core.Block { indent: 1, ..n }))
+        d.set_block(6, .Some(n))
+        d.set_block(10, .Some(n))
+        let l = Layout {}
+        l.update(d, 400.0)
+        assert l.paras.map { p => p.ordinal } == [1u64, 1, 2, 2, 0, 1]
+    }
+}
+
+test "carets and clicks agree everywhere" {
+    provide { Ruler.Even } {
+        let d = doc("The quick 👩‍👩‍👧 fox\n\njumps over é and 日本語 again and again")
+        d.toggle(sp(4, 9), .Bold)
+        let l = Layout {}
+        l.update(d, 120.0)
+        let at: u64 = 0
+        while at < d.len() {
+            let c = l.caret(d.text, at)
+            assert l.hit(d.text, c.x + 0.1, c.y + 2.0) == at
+            at = daisynotes.core.next_grapheme(d.text, at)
+        }
+        assert l.hit(d.text, 5.0, -10.0) == 0
+        assert l.hit(d.text, 5.0, 9_999.0) == d.len()
+    }
+}
+
+test "selection boxes cover each line and mark line breaks" {
+    provide { Ruler.Even } {
+        let d = doc("aaa bbb ccc\n\nz")
+        let l = Layout {}
+        l.update(d, 56.0)
+        let bs = l.boxes(d.text, sp(4, 14), 0.0, 1_000.0)
+        assert bs.len() == 4
+        assert bs[0].x == 32.0
+        assert bs[2].w > 0.0
+        assert l.boxes(d.text, sp(4, 4), 0.0, 1_000.0).is_empty()
+        assert l.line_span(9) == sp(8, 11)
+    }
+}

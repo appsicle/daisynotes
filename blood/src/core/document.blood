@@ -1,0 +1,490 @@
+/// One note: text, voice, inline runs, paragraph marks, anchors and undo.
+///
+/// Every text change is a `Splice` that records the exact runs and marks on both sides of the
+/// edit. Undo and redo put those back verbatim, so formatting can't be lost by replaying rules.
+namespace daisynotes.core
+
+struct Splice {
+    at: u64
+    old: str
+    new: str
+    runs_old: Vec<Run>
+    runs_new: Vec<Run>
+    marks_old: Vec<Mark>
+    marks_new: Vec<Mark>
+}
+
+enum Op {
+    Text(Splice)
+    Restyle { span: Span, before: Vec<Run>, after: Vec<Run> }
+    Voice { before: Voice, after: Voice }
+    Marks { span: Span, before: Vec<Mark>, after: Vec<Mark> }
+}
+
+@derive(Copy, Eq) enum Merge { Never, Typing { end: u64 }, Backspace { start: u64 } }
+
+struct Group { ops: Vec<Op>, merge: Merge, before: Option<Span>, after: Option<Span> }
+
+@derive(Copy) struct Anchor { id: u64, span: Span }
+
+pub struct Document {
+    pub text: str = ""
+    pub voice: Voice = Voice {}
+    pub runs: Vec<Run> = []
+    pub marks: Vec<Mark> = []
+    pub version: u64 = 0
+    priv anchors: Vec<Anchor> = []
+    priv next_anchor: u64 = 1
+    priv undo_stack: Vec<Group> = []
+    priv redo_stack: Vec<Group> = []
+    priv open: bool = false
+}
+
+pub fn Document.new() -> Document { Document {} }
+
+/// A document holding `text`, with nothing to undo.
+pub fn Document.of(move text: str) -> Document { Document { text: move text } }
+
+pub fn Document.len(d: Document) -> u64 { d.text.len() }
+pub fn Document.is_empty(d: Document) -> bool { d.text.is_empty() }
+pub fn Document.slice(d: Document, s: Span) -> str {
+    let c = d.clamp(s)
+    d.text[c.start..c.end].clone()
+}
+pub fn Document.clamp(d: Document, s: Span) -> Span { Span.new(snap(d.text, s.start), snap(d.text, s.end)) }
+
+/// First line with words in it, trimmed. Empty when there are none.
+pub fn Document.title(d: Document) -> str {
+    let at: u64 = 0
+    while true {
+        let line = paragraph_at(d.text, at)
+        let t = d.text[line.start..line.end].trim()
+        if !t.is_empty() { return t }
+        if line.end >= d.text.len() { return "" }
+        at = line.end + 1
+    }
+    ""
+}
+
+/// The words after the title on one line, at most 120 characters.
+pub fn Document.preview(d: Document) -> str {
+    let at: u64 = 0
+    let titled = false
+    while !titled {
+        let line = paragraph_at(d.text, at)
+        titled = !d.text[line.start..line.end].trim().is_empty()
+        if line.end >= d.text.len() { return "" }
+        at = line.end + 1
+    }
+    let out = ""
+    let count: u64 = 0
+    let gap = false
+    while at < d.text.len() {
+        let ch = std.text.decode_char(d.text, at)
+        at += ch.len
+        if std.text.is_whitespace(ch.c) {
+            gap = count > 0
+            continue
+        }
+        let need: u64 = if gap { 2 } else { 1 }
+        if count + need > 120 { break }
+        if gap { out.push(" ") }
+        std.text.push_char(mut out, ch.c)
+        count += need
+        gap = false
+    }
+    out
+}
+
+// Runs.
+
+pub fn Document.style_at(d: Document, at: u64) -> Style {
+    for r in d.runs { if r.start <= at && at < r.end { return r.style } }
+    Style {}
+}
+
+/// The style typing takes at `at`: that of the character before it on the same line, or of the
+/// character after it at the start of a line.
+pub fn Document.style_for_insertion(d: Document, at: u64) -> Style {
+    let p = snap(d.text, at)
+    if p == 0 { return Style {} }
+    d.style_at(std.text.char_start_before(d.text, p))
+}
+
+/// Tiles covering all of `s` in order, plain gaps included.
+pub fn Document.tiles(d: Document, s: Span) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let at = s.start
+    for r in d.runs {
+        if r.end <= s.start { continue }
+        if r.start >= s.end { break }
+        let a = std.num.max(r.start, s.start)
+        let b = std.num.min(r.end, s.end)
+        if a > at { out.push(Run { start: at, end: a, style: Style {} }) }
+        out.push(Run { start: a, end: b, style: r.style })
+        at = b
+    }
+    if at < s.end { out.push(Run { start: at, end: s.end, style: Style {} }) }
+    out
+}
+
+priv fn push_run(mut out: Vec<Run>, r: Run) {
+    if r.start >= r.end || r.style.is_plain() { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].end == r.start && out[n - 1].style == r.style {
+        out[n - 1].end = r.end
+        return
+    }
+    out.push(r)
+}
+
+/// Replace the runs over `[a, a + removed)` with `mid`, which covers `[a, a + added)`.
+fn Document.splice_runs(mut d: Document, a: u64, removed: u64, added: u64, mid: [Run]) {
+    let b = a + removed
+    let out: Vec<Run> = Vec.with_capacity(d.runs.len() + mid.len() + 1)
+    for r in d.runs { if r.start < a { push_run(mut out, Run { start: r.start, end: std.num.min(r.end, a), style: r.style }) } }
+    for r in mid { push_run(mut out, r) }
+    for r in d.runs {
+        if r.end > b { push_run(mut out, Run { start: std.num.max(r.start, b) - removed + added, end: r.end - removed + added, style: r.style }) }
+    }
+    d.runs = move out
+}
+
+// Marks.
+
+/// The list, checkbox or heading of the paragraph starting at `at`.
+pub fn Document.block_at(d: Document, at: u64) -> Option<Block> {
+    for m in d.marks { if m.at == at && !m.block.is_image() { return .Some(m.block) } }
+    .None
+}
+
+pub fn Document.image_at(d: Document, at: u64) -> Option<Block> {
+    for m in d.marks { if m.at == at && m.block.is_image() { return .Some(m.block) } }
+    .None
+}
+
+priv fn Document.marks_in(d: Document, a: u64, b: u64) -> Vec<Mark> { d.marks.filter { m => m.at >= a && m.at <= b } }
+
+/// Replace the marks in `[a, a + removed]` with `mid` and shift the later ones.
+priv fn Document.splice_marks(mut d: Document, a: u64, removed: u64, added: u64, mid: [Mark]) {
+    let b = a + removed
+    let out: Vec<Mark> = Vec.with_capacity(d.marks.len() + mid.len())
+    for m in d.marks { if m.at < a { out.push(m) } }
+    for m in mid { out.push(m) }
+    // A list item and an image can share an empty line: keep one order for every path.
+    if out.len() > 1 { out.sort_by_key { m => m.order() } }
+    for m in d.marks { if m.at > b { out.push(Mark { at: m.at - removed + added, block: m.block }) } }
+    d.marks = move out
+}
+
+/// Where the marks of `[a, b]` go when `new` replaces that text.
+priv fn Document.remap_marks(d: Document, a: u64, b: u64, new: str) -> Vec<Mark> {
+    let n = new.len()
+    let starts = is_line_start(d.text, a)
+    // Whole lines went away: what follows at `b` keeps its own line, and its own block.
+    let whole = b > a && starts && d.text.byte(b - 1) == '\n'
+    let ends_line = n > 0 && new.byte(n - 1) == '\n'
+    // The line at `b` still starts a line when whole lines were cut or the new text ends in one.
+    let tail_at = a + n
+    let tail_ok = ends_line || (n == 0 && whole) || (n == 0 && a == b)
+    let out: Vec<Mark> = []
+    for m in d.marks {
+        if m.at < a || m.at > b { continue }
+        if a == b {
+            // Pure insertion in front of this paragraph's first character.
+            if m.block.is_image() || ends_line { out.push(Mark { at: tail_at, block: m.block }) } else { out.push(m) }
+        } else if m.at == b {
+            if tail_ok && !(m.block.is_image() && b == d.text.len() && a == 0) { out.push(Mark { at: tail_at, block: m.block }) }
+        } else if m.at == a && !m.block.is_image() && !(whole && n == 0) {
+            out.push(m)
+        }
+    }
+    out
+}
+
+priv fn Document.set_block_op(d: Document, at: u64, block: Option<Block>, image: bool) -> Option<Op> {
+    let before = d.marks_in(at, at)
+    let after = before.filter { m => m.block.is_image() != image }
+    if block is .Some(b) { after.push(Mark { at, block: b }) }
+    if before == after { return .None }
+    .Some(Op.Marks { span: Span.caret(at), before: move before, after: move after })
+}
+
+/// Make the paragraph starting at `at` a list item, checkbox or heading, or plain with `.None`.
+pub fn Document.set_block(mut d: Document, at: u64, block: Option<Block>) {
+    if move d.set_block_op(at, block, false) is .Some(op) { d.commit([move op], .None, .None) }
+}
+
+/// Like `set_block`, undone together with the edit just made.
+pub fn Document.set_block_joined(mut d: Document, at: u64, block: Option<Block>) {
+    if move d.set_block_op(at, block, false) is .Some(op) { d.commit_joined(move op) }
+}
+
+pub fn Document.set_image(mut d: Document, at: u64, block: Option<Block>) {
+    if move d.set_block_op(at, block, true) is .Some(op) { d.commit([move op], .None, .None) }
+}
+
+pub fn Document.set_image_joined(mut d: Document, at: u64, block: Option<Block>) {
+    if move d.set_block_op(at, block, true) is .Some(op) { d.commit_joined(move op) }
+}
+
+// Anchors: spans that follow edits to the text.
+
+pub fn Document.anchor(mut d: Document, s: Span) -> u64 {
+    let id = d.next_anchor
+    d.next_anchor += 1
+    d.anchors.push(Anchor { id, span: d.clamp(s) })
+    id
+}
+
+pub fn Document.anchor_span(d: Document, id: u64) -> Option<Span> {
+    for a in d.anchors { if a.id == id { return .Some(a.span) } }
+    .None
+}
+
+pub fn Document.release_anchor(mut d: Document, id: u64) { d.anchors.retain { a => a.id != id } }
+
+priv fn Document.move_anchors(mut d: Document, a: u64, removed: u64, added: u64) {
+    let b = a + removed
+    if removed > 0 {
+        d.anchors.retain { x => !(a <= x.span.start && x.span.end <= b) }
+        for x in mut d.anchors {
+            if b <= x.span.start {
+                x.span = Span { start: x.span.start - removed, end: x.span.end - removed }
+            } else if a < x.span.end {
+                x.span = Span { start: std.num.min(x.span.start, a), end: if x.span.end >= b { x.span.end - removed } else { a } }
+            }
+        }
+    }
+    if added > 0 {
+        for x in mut d.anchors {
+            if a <= x.span.start {
+                x.span = Span { start: x.span.start + added, end: x.span.end + added }
+            } else if a < x.span.end { x.span.end += added }
+        }
+    }
+}
+
+// Applying ops.
+
+priv fn Document.put_text(mut d: Document, at: u64, removed: u64, new: str) {
+    let out = std.text.Builder.with_capacity(d.text.len() - removed + new.len())
+    out.push_str_range(d.text, 0, at)
+    out.push_str_range(new, 0, new.len())
+    out.push_str_range(d.text, at + removed, d.text.len() - at - removed)
+    d.text = out.to_str()
+}
+
+priv fn Document.apply(mut d: Document, op: Op, back: bool) {
+    match op {
+        .Text(s) => {
+            let removed = if back { s.new.len() } else { s.old.len() }
+            let added = if back { s.old.len() } else { s.new.len() }
+            d.splice_runs(s.at, removed, added, if back { s.runs_old } else { s.runs_new })
+            d.splice_marks(s.at, removed, added, if back { s.marks_old } else { s.marks_new })
+            d.put_text(s.at, removed, if back { s.old } else { s.new })
+            d.move_anchors(s.at, removed, added)
+        }
+        .Restyle { span, before, after } => d.splice_runs(span.start, span.len(), span.len(), if back { before } else { after })
+        .Voice { before, after } => d.voice = if back { before } else { after }
+        .Marks { span, before, after } => d.splice_marks(span.start, span.len(), span.len(), if back { before } else { after })
+    }
+}
+
+priv fn Document.commit(mut d: Document, move ops: Vec<Op>, before: Option<Span>, after: Option<Span>) {
+    for op in ops { d.apply(op, false) }
+    d.redo_stack.clear()
+    d.undo_stack.push(Group { ops: move ops, merge: .Never, before, after })
+    d.open = false
+    d.version += 1
+}
+
+/// Undo `op` together with the last edit, if that edit's group is still open.
+priv fn Document.commit_joined(mut d: Document, move op: Op) {
+    let n = d.undo_stack.len()
+    if !d.open || n == 0 {
+        d.commit([move op], .None, .None)
+        return
+    }
+    d.apply(op, false)
+    d.redo_stack.clear()
+    d.undo_stack[n - 1].ops.push(move op)
+    d.undo_stack[n - 1].merge = .Never
+    d.version += 1
+}
+
+priv fn Document.splice_op(d: Document, s: Span, new: str, runs_new: Vec<Run>) -> Splice {
+    Splice {
+        at: s.start
+        old: d.text[s.start..s.end].clone()
+        new: new.clone()
+        runs_old: d.tiles(s)
+        runs_new: runs_new.clone()
+        marks_old: d.marks_in(s.start, s.end)
+        marks_new: d.remap_marks(s.start, s.end, new)
+    }
+}
+
+/// Replace `span` with `new`, which takes `style`. Returns where the inserted text ends.
+/// Text typed on an image's own line pushes the image down to the next one.
+pub fn Document.replace_styled(mut d: Document, span: Span, new: str, style: Style) -> u64 {
+    let s = d.clamp(span)
+    if s.is_empty() && new.is_empty() { return s.start }
+    let text = new.clone()
+    if s.is_empty() && !new.ends_with("\n") && d.image_at(s.start) is .Some(_) { text.push("\n") }
+    let end = s.start + new.len()
+    let runs: Vec<Run> = if new.is_empty() { [] } else { [Run { start: s.start, end, style }] }
+    let single_back = !s.is_empty() && new.is_empty() && prev_grapheme(d.text, s.end) == s.start
+    let op = Op.Text(d.splice_op(s, text, runs))
+    let n = d.undo_stack.len()
+    let joins = d.open && n > 0 && match d.undo_stack[n - 1].merge {
+        .Typing { end: e } => s.is_empty() && e == s.start
+        .Backspace { start } => single_back && start == s.end
+        .Never => false
+    }
+    let merge: Merge = if s.is_empty() { .Typing { end } } else if single_back { .Backspace { start: s.start } } else { .Never }
+    if joins {
+        d.apply(op, false)
+        d.redo_stack.clear()
+        let first = d.undo_stack[n - 1].before
+        if single_back && first is .Some(f) { d.undo_stack[n - 1].before = .Some(Span { start: s.start, end: f.end }) }
+        d.undo_stack[n - 1].after = .Some(Span.caret(end))
+        d.undo_stack[n - 1].merge = merge
+        d.undo_stack[n - 1].ops.push(move op)
+        d.version += 1
+    } else {
+        d.commit([move op], .Some(s), .Some(Span.caret(end)))
+        d.undo_stack[d.undo_stack.len() - 1].merge = merge
+    }
+    d.open = true
+    end
+}
+
+pub fn Document.replace(mut d: Document, span: Span, new: str) -> u64 {
+    let s = d.clamp(span)
+    d.replace_styled(s, new, d.style_for_insertion(s.start))
+}
+
+pub fn Document.insert(mut d: Document, at: u64, new: str) -> u64 { d.replace(Span.caret(at), new) }
+pub fn Document.delete(mut d: Document, s: Span) { let _ = d.replace(s, "") }
+
+/// Remove an image together with its line.
+pub fn Document.remove_image(mut d: Document, at: u64) {
+    if !(d.image_at(at) is .Some(_)) { return }
+    let ops: Vec<Op> = []
+    if move d.set_block_op(at, .None, true) is .Some(op) { ops.push(move op) }
+    d.commit(move ops, .Some(Span.caret(at)), .Some(Span.caret(at)))
+    d.open = true
+    if at < d.text.len() && d.text.byte(at) == '\n' {
+        let cut = Op.Text(d.splice_op(Span { start: at, end: at + 1 }, "", []))
+        d.commit_joined(move cut)
+    }
+    d.open = false
+}
+
+/// Bold, italic, underline and strike come off only when all of `span` has them.
+pub fn Document.toggle(mut d: Document, span: Span, t: Toggle) {
+    let s = d.clamp(span)
+    if s.is_empty() { return }
+    let before = d.tiles(s)
+    let on = match t {
+        .Bold => before.find_index { r => !r.style.bold } is .Some(_)
+        .Italic => before.find_index { r => !r.style.italic } is .Some(_)
+        .Underline => before.find_index { r => !r.style.underline } is .Some(_)
+        .Strike => before.find_index { r => !r.style.strike } is .Some(_)
+        .Ink(_) => true
+    }
+    let after = before.map { r => Run { start: r.start, end: r.end, style: r.style.with(t, on) } }
+    if before == after { return }
+    d.commit([Op.Restyle { span: s, before: move before, after: move after }], .Some(s), .Some(s))
+}
+
+pub fn Style.with(s: Style, t: Toggle, on: bool) -> Style {
+    match t {
+        .Bold => Style { bold: on, ..s }
+        .Italic => Style { italic: on, ..s }
+        .Underline => Style { underline: on, ..s }
+        .Strike => Style { strike: on, ..s }
+        .Ink(ink) => Style { ink, ..s }
+    }
+}
+
+/// `s` with one attribute flipped, for a style staged at the caret.
+pub fn Style.flipped(s: Style, t: Toggle) -> Style {
+    s.with(t, match t { .Bold => !s.bold, .Italic => !s.italic, .Underline => !s.underline, .Strike => !s.strike, .Ink(_) => true })
+}
+
+pub fn Document.set_voice(mut d: Document, voice: Voice) {
+    if voice == d.voice { return }
+    d.commit([Op.Voice { before: d.voice, after: voice }], .None, .None)
+}
+
+/// Start a new undo step with the next edit.
+pub fn Document.break_undo(mut d: Document) { d.open = false }
+pub fn Document.can_undo(d: Document) -> bool { !d.undo_stack.is_empty() }
+pub fn Document.can_redo(d: Document) -> bool { !d.redo_stack.is_empty() }
+
+/// What to select after undo or redo. `keep` means the change had no place in the text.
+@derive(Copy, Eq, Show) pub enum Restored { Nothing, Keep, Select(Span) }
+
+pub fn Document.undo(mut d: Document) -> Restored {
+    let g = d.undo_stack.pop() catch { NotFound {} => return .Nothing }
+    d.open = false
+    let i = g.ops.len()
+    while i > 0 {
+        i -= 1
+        d.apply(g.ops[i], true)
+    }
+    d.version += 1
+    let at = g.before
+    d.redo_stack.push(move g)
+    match at { .Some(s) => .Select(s), .None => .Keep }
+}
+
+pub fn Document.redo(mut d: Document) -> Restored {
+    let g = d.redo_stack.pop() catch { NotFound {} => return .Nothing }
+    d.open = false
+    for op in g.ops { d.apply(op, false) }
+    d.version += 1
+    let at = g.after
+    d.undo_stack.push(move g)
+    match at { .Some(s) => .Select(s), .None => .Keep }
+}
+
+// Fragments: what copy and paste carry.
+
+/// A piece of a note with every offset counted from its own start.
+pub struct Fragment { pub text: str = "", pub runs: Vec<Run> = [], pub marks: Vec<Mark> = [] }
+
+pub fn Document.fragment(d: Document, span: Span) -> Fragment {
+    let s = d.clamp(span)
+    let runs: Vec<Run> = []
+    for r in d.tiles(s) { push_run(mut runs, Run { start: r.start - s.start, end: r.end - s.start, style: r.style }) }
+    let marks: Vec<Mark> = []
+    for m in d.marks { if m.at >= s.start && m.at < s.end { marks.push(Mark { at: m.at - s.start, block: m.block }) } }
+    Fragment { text: d.text[s.start..s.end].clone(), runs: move runs, marks: move marks }
+}
+
+/// Paste `f` over `span` as one undo step. Returns where it ends.
+pub fn Document.paste(mut d: Document, span: Span, f: Fragment) -> u64 {
+    let s = d.clamp(span)
+    if s.is_empty() && f.text.is_empty() { return s.start }
+    d.break_undo()
+    let runs: Vec<Run> = []
+    for r in f.runs { runs.push(Run { start: r.start + s.start, end: r.end + s.start, style: r.style }) }
+    let text = f.text.clone()
+    let end = s.start + text.len()
+    if s.is_empty() && !text.ends_with("\n") && d.image_at(s.start) is .Some(_) { text.push("\n") }
+    let splice = d.splice_op(s, text, runs)
+    let whole_line = is_line_start(d.text, s.start)
+    for m in f.marks {
+        // A block only sticks where its text really starts a line.
+        if m.at == 0 && !whole_line { continue }
+        let at = m.at + s.start
+        splice.marks_new.retain { x => !(x.at == at && x.block.is_image() == m.block.is_image()) }
+        splice.marks_new.push(Mark { at, block: m.block })
+    }
+    splice.marks_new.sort_by_key { m => m.order() }
+    d.commit([Op.Text(move splice)], .Some(s), .Some(Span.caret(end)))
+    end
+}

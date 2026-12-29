@@ -1,29 +1,32 @@
 # Daisy Notes
 
-A quiet place to write, with a friend in the margin.
+Write notes and discover related articles and photos.
 
 **[daisynotes.app](https://daisynotes.app)** · [Download for macOS](https://github.com/appsicle/daisynotes/releases/latest/download/DaisyNotes.dmg)
 
-Daisy Notes is a native macOS writing app — Rust + [GPUI](https://www.gpui.rs) (Zed's
-GPU-accelerated UI framework) — with a companion who reads alongside you and,
-when there's genuinely something to say, leaves a small note: a quiet highlight
-on the exact passage that opens its card on hover, or a reaction emoji resting
-out in the margin. Most of the time it stays silent.
+Daisy Notes is a native macOS writing app, written in [Blood](https://blood-lang.org).
 
-- **On-device by default** — Gemma 3 via llama.cpp on Metal; nothing leaves
-  your Mac. Add a Claude API key in Settings for the smartest margin friend.
-- **Local-first** — every word in SQLite on disk, saved on every pause.
-- **Native, the real kind** — no web view; Core Text shaping, Metal rendering,
-  sub-second cold launch.
+- **Local-first**: every word in one SQLite file on disk, saved on every pause.
+- **Native**: no web view. Core Text shaping, Metal rendering.
+
+Needs an Apple silicon Mac on macOS 15 or later.
+
+## Discoveries
+
+Discoveries runs automatically while the sidebar is open. After a pause Daisy sends Exa a short search. It uses broad themes for recognized journal entries and up to six topic words for other passages or selections. The local filter can miss sensitive text. Close the sidebar before writing anything private. The app fetches preview images and sometimes page metadata from HTTPS source sites. Pinned links and excerpts stay in the local database.
+
+Search uses Exa’s rate-limited hosted MCP server by default. If a local Exa key is already in macOS Keychain, the app uses direct search billed to that account.
 
 ## Develop
 
 ```sh
-cargo run            # debug build, logs to /tmp/daisynotes-debug.log
-cargo test           # ~240 tests across 12 crates
-cargo clippy --workspace --all-targets
-DAISYNOTES_LOCAL_E2E=1 cargo test -p daisynotes-local --test e2e -- --ignored   # real on-device generation (needs a downloaded model)
+scripts/build.sh             # dist/daisynotes
+scripts/package.sh --local   # dist/DaisyNotes.app, ad-hoc signed
+cd blood && blood test       # the whole suite; add --release --seeds 0:4000 -k random for a long sweep
 ```
+
+Try the app on throwaway notes with `DAISYNOTES_DATA_DIR=/tmp/daisy dist/DaisyNotes.app/Contents/MacOS/DaisyNotes`.
+To run it offscreen and take screenshots, set `DAISYNOTES_SCRIPT` (see `blood/src/dev.blood`).
 
 ## Ship
 
@@ -45,24 +48,16 @@ page serves. CI only publishes ad-hoc pre-releases for testing. See
 
 ## Layout
 
-| crate | owns |
+| in `blood/src` | owns |
 |---|---|
-| `app` | composition root, workspace, settings, agent orchestration |
-| `core` | document model, spans, undo, anchors |
-| `editor` | the writing surface: layout, paint, overlays, annotations |
-| `agent` | trigger engine, prompts, decision parsing, quote anchoring |
-| `api` | Claude worker thread |
-| `local` | on-device worker: llama.cpp, GBNF grammar, model downloads |
-| `entries` | sidebar |
-| `topbar` | window chrome |
-| `commands` | actions, keymap, menus |
-| `storage` | SQLite (WAL) |
-| `theme` | tokens, OKLCH machinery, presets |
-| `ui` | shared widgets, icons, fonts |
+| `core` | the document: text, styles, blocks, undo, the file format, Markdown |
+| `page` | the editor: line breaking, carets, clicks, what each key does |
+| `store` | SQLite |
+| `app` | the window's state and how it's drawn |
+| `native` | the C and Objective-C that talks to macOS, SQLite and Exa |
+| `main.blood`, `dev.blood` | the event loop, menus, and the offscreen test driver |
+
+`PLAN.md` is the original product plan. Its engineering sections describe the Rust version, up to 0.1.10.
 
 `marketing/` is the landing page — a Vite static site deployed to Cloudflare
 Pages at [daisynotes.app](https://daisynotes.app) (see `.github/workflows/marketing.yml`).
-
-The companion concept is still called **"the muse"** throughout the code
-(`muse_flow`, `tokens.muse`, the `MuseNow` action) — only the product was
-renamed from Muse to Daisy Notes. See [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md).

@@ -1,0 +1,226 @@
+/// Daisy Notes: opens the database and a window, then turns events into messages.
+namespace daisynotes
+
+/// Measures with the fonts the window draws with.
+layer Ruler.Window(host: u64): daisynotes.page.Ruler needs { ui.WindowHost } {
+    fn width(text: str, size: f32, face: u32) -> f32 {
+        let slot = daisynotes.app.FACE_NOTE + face.to_u8()
+        ui.WindowHost.measure_text(host, text, size, slot.to_u64(), "")
+    }
+}
+
+fn data_dir() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("DAISYNOTES_DATA_DIR") ?? ""
+    if !own.is_empty() { return own }
+    "${std.sys.Env.var("HOME") ?? "/tmp"}/Library/Application Support/DaisyNotes"
+}
+
+fn font_file(dir: str, v: daisynotes.core.Voice, face: u32) -> str {
+    let base = std.num.clamp(v.weight / 100 * 100, 300, 700)
+    let weight = if face & 1 == 1 { 700 } else { base }
+    "$dir/${v.family.name()}-$weight${if face & 2 == 2 { "i" } else { "" }}.ttf"
+}
+
+fn sync_fonts(mut r: ui.app.Runner<ui.app.Main, daisynotes.app.Msg>, mut s: daisynotes.app.State, fonts: str) needs { ui.WindowHost } {
+    let v = s.ed.doc.voice
+    if v.family == s.fonts_for.family && v.weight == s.fonts_for.weight { return }
+    for f in 0..4u32 { r.font(daisynotes.app.FACE_NOTE + f.to_u8(), font_file(fonts, v, f)) }
+    s.fonts_for = v
+}
+
+/// Give the window the pictures this note shows, and take back the rest.
+fn sync_pictures(mut r: ui.app.Runner<ui.app.Main, daisynotes.app.Msg>, mut s: daisynotes.app.State) needs { ui.WindowHost, daisynotes.store.Sql, daisynotes.native.Mac } {
+    if !s.web.retire.is_empty() || !s.web.pixels.is_empty() {
+        let _ = r.with_window(ui.app.MAIN) { mut w =>
+            for raw in s.web.retire { w.release_image(ui.ImageId { raw }) }
+            for pic in s.web.pixels {
+                let raw = w.upload_image(pic.1, 536, 260).raw
+                if raw != 0 { s.web.textures.insert(pic.0, raw) }
+            }
+        }
+        s.web.retire.clear()
+        s.web.pixels.clear()
+        r.invalidate_all()
+    }
+    let wanted: Vec<u64> = []
+    for m in s.ed.doc.marks { if m.block.is_image() && !wanted.contains(m.block.id) { wanted.push(m.block.id) } }
+    for id in s.images.keys() {
+        if !wanted.contains(id) {
+            if s.images.remove(id) is .Some(raw) && raw != 0 { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(ui.ImageId { raw }) } }
+        }
+    }
+    for id in wanted {
+        if s.images.contains(id) { continue }
+        // Remember failures too, so a broken picture isn't decoded again on every key.
+        let raw: u32 = 0
+        let blob = s.db.blob(id) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => .None }
+        if blob is .Some(bytes) && daisynotes.native.picture(bytes, 2_048) is .Some(p) {
+            let _ = r.with_window(ui.app.MAIN) { mut w => raw = w.upload_image(p.rgba, p.w.to_u64(), p.h.to_u64()).raw }
+        }
+        s.images.insert(id, raw)
+    }
+}
+
+fn shell(s: daisynotes.app.State, mut sh: ui.app.Shell<ui.app.Main, daisynotes.app.Msg>) {
+    let title = s.ed.doc.title()
+    sh.window_with(ui.app.MAIN, if title.is_empty() { "Daisy Notes" } else { title }, ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 1_280.0, h: 760.0 }, min: .Some(ui.Size { w: 560.0, h: 420.0 }), toolbar: .Unified {} }
+        theme: if s.dark { .Dark } else { .Light }
+        motion: if s.calm { .Reduced } else { .Full }
+    })
+    sh.on_change { i => .Resized { w: i.w, h: i.h, focused: i.focused } }
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+    if s.web.due > 0 && (s.focused || s.scripted) && !s.focus_mode && s.panel is .None { sh.at("discover", s.web.due * 1_000_000, .Web(.Search)) }
+    if s.web.busy && s.focused && !s.calm && !s.focus_mode { sh.every("bloom", std.time.millis(33), .Web(.Pulse)) }
+    if s.web.reveal > 0 { sh.at("reveal", s.web.reveal * 1_000_000, .Web(.Reveal)) }
+    if s.dirty { sh.at("save", s.save_at * 1_000_000, .Save) }
+    if s.toast is .Some(t) { sh.at("toast", t.until * 1_000_000, .HideToast) }
+    if s.focused && s.page_focused && s.panel is .None { sh.every("blink", std.time.millis(560), .Blink) }
+}
+
+struct Item { menu: str, title: str, key: str, command: daisynotes.app.Command }
+
+fn menu_items() -> Vec<Item> {
+    [
+        Item { menu: "", title: "Settings…", key: ",", command: .Settings }
+        Item { menu: "", title: "Check for Updates…", key: "", command: .Updates }
+        Item { menu: "File", title: "New Note", key: "n", command: .New }
+        Item { menu: "File", title: "Open…", key: "k", command: .Open }
+        Item { menu: "File", title: "Export as Markdown…", key: "^E", command: .Export }
+        Item { menu: "File", title: "Recently Deleted", key: "", command: .Trash }
+        Item { menu: "Edit", title: "Find in Note", key: "f", command: .Find }
+        Item { menu: "Edit", title: "Find Next", key: "g", command: .FindNext }
+        Item { menu: "Edit", title: "Find Previous", key: "^G", command: .FindPrev }
+        Item { menu: "Edit", title: "Copy as Markdown", key: "^C", command: .CopyMarkdown }
+        Item { menu: "Format", title: "Heading", key: "1", command: .Heading }
+        Item { menu: "Format", title: "Subheading", key: "2", command: .Subheading }
+        Item { menu: "Format", title: "Bullets", key: "^L", command: .Bullets }
+        Item { menu: "Format", title: "Numbers", key: "^N", command: .Numbers }
+        Item { menu: "Format", title: "Checkboxes", key: "^T", command: .Todo }
+        Item { menu: "Format", title: "Strikethrough", key: "^X", command: .Strike }
+        Item { menu: "View", title: "Sidebar", key: "\\", command: .Sidebar }
+        Item { menu: "View", title: "Focus", key: "^F", command: .Focus }
+        Item { menu: "View", title: "Day or Night", key: "^D", command: .Theme }
+    ]
+}
+
+fn draw(_w: ui.app.Main, s: daisynotes.app.State, mut v: ui.View<daisynotes.app.Msg>) { daisynotes.app.draw(s, mut v) }
+
+fn page_id() -> ui.Id { ui.key("root").child("main").child("page") }
+
+/// Handle a message that didn't come from the window itself, such as a menu pick.
+pub fn deliver(mut r: ui.app.Runner<ui.app.Main, daisynotes.app.Msg>, mut s: daisynotes.app.State, move m: daisynotes.app.Msg) needs { ui.WindowHost, daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let _ = r.send(mut s, ui.app.MAIN, move m) { mut st, move msg, mut cmds => on(mut st, move msg, mut cmds) }
+    r.invalidate_all()
+}
+
+fn on(mut s: daisynotes.app.State, move m: daisynotes.app.Msg, mut cmds: ui.Cmds<daisynotes.app.Msg>) needs { daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    s.handle(move m)
+    if s.want_page_focus {
+        cmds.focus(page_id())
+        s.want_page_focus = false
+    } else if s.want_field {
+        cmds.focus(if s.panel is .Open { ui.key("root").child("veil").child("place").child("sheet").child("head").child("q") } else { page_id().child("find").child("bar").child("q") })
+        s.want_field = false
+    }
+    if s.quit { cmds.quit() }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, daisynotes.store.Sql, daisynotes.native.Mac, std.sys.Host } {
+        // One-shot Keychain setup. Never pass a secret as a command line argument.
+        if std.sys.Env.var("DAISYNOTES_IMPORT_EXA_FILE") is .Some(file) {
+            let key = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 1 }
+            if key.trim().is_empty() { return 1 }
+            return if daisynotes.native.Mac.exa_write(key.trim()) == 1 { 0 } else { 1 }
+        }
+        let dir = data_dir()
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+        let db = daisynotes.store.Store.open("$dir/daisynotes.sqlite3") catch {
+            daisynotes.store.Error.Newer => {
+                std.sys.Stdio.eprintln("Daisy Notes: these notes were written by a newer version.")
+                return 3
+            }
+            daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed => {
+                std.sys.Stdio.eprintln("Daisy Notes: can't open the notes in $dir.")
+                return 3
+            }
+        }
+        // Before 0.2 first writes to a database, keep a copy of it as it was.
+        let backup = "$dir/before-0.2.sqlite3"
+        let had = std.sys.Fs.exists(backup) catch { std.sys.IoError { .. } => true }
+        if !had { db.back_up(backup) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => () } }
+
+        let script = std.sys.Env.var("DAISYNOTES_SCRIPT") ?? ""
+        let trace = !script.is_empty() && (std.sys.Env.var("DAISYNOTES_TRACE") ?? "") == "1" && !(std.sys.Env.var("DAISYNOTES_DATA_DIR") ?? "").is_empty()
+        let r = if script.is_empty() || trace { ui.app.Runner.open<ui.app.Main, daisynotes.app.Msg>() } else { ui.app.Runner.open_headless<ui.app.Main, daisynotes.app.Msg>() }
+        defer r.close()
+        let fonts = "${std.sys.Env.var("DAISYNOTES_RESOURCES") ?? daisynotes.native.resources()}/fonts"
+        r.font(daisynotes.app.FACE_UI, "$fonts/ui.otf")
+        r.font(daisynotes.app.FACE_SOURCE, "$fonts/literata-600.ttf")
+        let s = daisynotes.app.State.new(db, daisynotes.native.Mac.reduce_motion() != 0)
+        s.scripted = !script.is_empty()
+        shell(s, mut r.sh)
+        r.reconcile_windows()
+        if !r.is_open(ui.app.MAIN) { return 2 }
+        let host = r.window_handle(ui.app.MAIN)
+        daisynotes.native.Mac.host(host)
+        for i in menu_items() { daisynotes.native.Mac.menu_add(i.menu, i.title, i.key, i.command.code()) }
+        if script.is_empty() { daisynotes.native.Mac.updates_start() }
+
+        provide { Ruler.Window(host) } {
+            sync_fonts(mut r, mut s, fonts)
+            s.start()
+            sync_fonts(mut r, mut s, fonts)
+            s.ed.relayout(s.column_w())
+            s.arrange()
+            let steps = daisynotes.dev.steps(script)
+            let interactive = trace && (std.sys.Env.var("DAISYNOTES_INTERACTIVE") ?? "") == "1"
+            let step_at = std.sys.Clock.now()
+            let at: u64 = 0
+            let started: u64 = 0
+            let dispatched: u64 = 0
+            while !s.quit {
+                let more = r.next(mut s, { st, mut sh => shell(st, mut sh) }, draw) { mut st, move m, mut cmds => on(mut st, move m, mut cmds) }
+                if trace && started > 0 {
+                    let end = std.perf.now_ns()
+                    std.sys.Stdio.eprintln("frame ${at} ${(dispatched - started) / 1000} ${(end - started) / 1000}")
+                    started = 0
+                }
+                if !more { break }
+                loop {
+                    let c = daisynotes.native.Mac.menu_next()
+                    if c == 0 { break }
+                    if daisynotes.app.Command.from_code(c) is .Some(cmd) { deliver(mut r, mut s, .Do(cmd)) }
+                }
+                if daisynotes.native.Mac.inbox_peek() != 0 {
+                    deliver(mut r, mut s, .Inbox)
+                }
+                let family = s.fonts_for
+                sync_fonts(mut r, mut s, fonts)
+                if s.fonts_for != family {
+                    s.ed.relayout(s.column_w())
+                    s.arrange()
+                    r.invalidate_all()
+                }
+                sync_pictures(mut r, mut s)
+                if at < steps.len() {
+                    if trace && steps[at].verb != "wait" { started = std.perf.now_ns() }
+                    if daisynotes.dev.play(steps[at], host, step_at, mut r, mut s) {
+                        at += 1
+                        step_at = std.sys.Clock.now()
+                    }
+                    if trace { dispatched = std.perf.now_ns() }
+                    r.wake_now()
+                } else if interactive {
+                    s.scripted = false
+                } else if !script.is_empty() { s.quit = s.flush() }
+            }
+            let _ = s.flush()
+        }
+        db.close()
+        daisynotes.native.Mac.leave(0)
+        0
+    }
+}

@@ -1,0 +1,77 @@
+/// A note as Markdown, for taking it elsewhere.
+namespace daisynotes.core
+
+pub fn Document.to_markdown(d: Document) -> str {
+    let out = ""
+    let at: u64 = 0
+    let counts: [u64; 9] = [0; 9]
+    let was_list = false
+    while true {
+        let line = paragraph_at(d.text, at)
+        let b = d.block_at(line.start)
+        let is_list = b is .Some(x) && x.is_list()
+        if was_list && !is_list && !line.is_empty() { out.push("\n") }
+        if b is .Some(x) {
+            if x.is_list() { for _ in 0..x.indent { out.push("    ") } }
+            let depth = std.num.min(x.indent.to_u64(), 8)
+            if x.is_list() { for k in depth + 1..9u64 { counts[k] = 0 } }
+            match x.kind {
+                .Bullet => out.push("- ")
+                .Todo => out.push(if x.done { "- [x] " } else { "- [ ] " })
+                .Number => {
+                    counts[depth] += 1
+                    out.push("${counts[depth]}. ")
+                }
+                .Heading => for _ in 0..x.indent + 1 { out.push("#") }
+                .Image => {}
+            }
+            if x.kind is .Heading { out.push(" ") }
+        } else { counts = [0; 9] }
+        if d.image_at(line.start) is .Some(_) { out.push("*[picture]*") }
+        for t in d.tiles(line) { push_marked(mut out, d.text[t.start..t.end], t.style) }
+        was_list = is_list
+        if line.end >= d.text.len() { break }
+        out.push("\n")
+        // Markdown runs neighbouring lines together unless a blank one parts them.
+        let next = line.end + 1
+        let more = next < d.text.len() && d.text.byte(next) != '\n'
+        if !line.is_empty() && more && !(is_list && d.block_at(next) is .Some(n) && n.is_list()) && !is_list { out.push("\n") }
+        at = next
+    }
+    out
+}
+
+/// Emphasis marks hug the words: spaces at either end stay outside them.
+priv fn push_marked(mut out: str, text: str, s: Style) {
+    let a: u64 = 0
+    let b = text.len()
+    while a < b && text.byte(a) == ' ' { a += 1 }
+    while b > a && text.byte(b - 1) == ' ' { b -= 1 }
+    if a == b {
+        out.push(text)
+        return
+    }
+    let open = ""
+    if s.strike { open.push("~~") }
+    if s.bold { open.push("**") }
+    if s.italic { open.push("*") }
+    let close = ""
+    if s.italic { close.push("*") }
+    if s.bold { close.push("**") }
+    if s.strike { close.push("~~") }
+    out.push(text[0..a])
+    out.push(open)
+    out.push(text[a..b])
+    out.push(close)
+    out.push(text[b..text.len()])
+}
+
+test "markdown keeps structure and emphasis" {
+    let d = Document.of("Trip\nPack light \nsocks\nhat\none\nDone")
+    d.set_block(0, .Some(Block { kind: .Heading }))
+    d.toggle(Span { start: 5, end: 16 }, .Bold)
+    d.set_block(17, .Some(Block { kind: .Todo, done: true }))
+    d.set_block(23, .Some(Block { kind: .Bullet, indent: 1 }))
+    d.set_block(27, .Some(Block { kind: .Number }))
+    assert d.to_markdown() == "# Trip\n\n**Pack light** \n\n- [x] socks\n    - hat\n1. one\n\nDone"
+}

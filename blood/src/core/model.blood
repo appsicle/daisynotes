@@ -1,0 +1,153 @@
+/// The vocabulary of a note: its voice, inline styles, paragraph blocks and text helpers.
+/// Offsets are always UTF-8 bytes on a character boundary.
+namespace daisynotes.core
+
+@derive(Copy, Eq, Show) pub enum Family { Literata, Inter, Quattro, Mono }
+
+pub fn Family.name(f: Family) -> str {
+    match f { .Literata => "literata", .Inter => "inter", .Quattro => "quattro", .Mono => "mono" }
+}
+
+pub fn Family.parse(s: str) -> Family {
+    match s { "inter" => .Inter, "quattro" => .Quattro, "mono" => .Mono, _ => .Literata }
+}
+
+/// The look of a whole note.
+@derive(Copy, Eq, Show) pub struct Voice {
+    pub family: Family = .Literata
+    pub size: f32 = 16.0
+    pub weight: u32 = 400
+}
+
+@derive(Copy, Eq, Show) pub enum Ink { Default, Rose, Lavender, Moss }
+
+@derive(Copy, Eq, Show) pub struct Style {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+    pub ink: Ink = .Default
+}
+
+pub fn Style.is_plain(s: Style) -> bool { s == Style {} }
+
+@derive(Copy, Eq, Show) pub enum Toggle { Bold, Italic, Underline, Strike, Ink(Ink) }
+
+@derive(Copy, Eq, Show) pub struct Span { pub start: u64, pub end: u64 }
+
+pub fn Span.new(a: u64, b: u64) -> Span { if a <= b { Span { start: a, end: b } } else { Span { start: b, end: a } } }
+pub fn Span.caret(at: u64) -> Span { Span { start: at, end: at } }
+pub fn Span.len(s: Span) -> u64 { s.end - s.start }
+pub fn Span.is_empty(s: Span) -> bool { s.start == s.end }
+
+/// One styled stretch of text. Stored runs are sorted, non-empty, never plain and coalesced.
+@derive(Copy, Eq, Show) pub struct Run { pub start: u64, pub end: u64, pub style: Style }
+
+@derive(Copy, Eq, Show) pub enum BlockKind { Bullet, Number, Todo, Heading, Image }
+
+/// What a paragraph is, when it is more than plain text.
+@derive(Copy, Eq, Show) pub struct Block {
+    pub kind: BlockKind
+    pub indent: u32 = 0
+    pub done: bool = false
+    /// Image only: blob id, natural size and chosen width (0 fits the column).
+    pub id: u64 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub width: u32 = 0
+}
+
+pub fn Block.is_image(b: Block) -> bool { b.kind is .Image }
+pub fn Block.is_list(b: Block) -> bool { b.kind is .Bullet | .Number | .Todo }
+
+/// A block attached to the paragraph that starts at `at`.
+@derive(Copy, Eq, Show) pub struct Mark { pub at: u64, pub block: Block }
+
+/// Sorts by place, a list item before the image on its line.
+pub fn Mark.order(m: Mark) -> u64 { m.at * 2 + (if m.block.is_image() { 1 } else { 0 }) }
+
+pub const MAX_INDENT: u32 = 8
+
+/// Clamp to the text and snap down to a character boundary.
+pub fn snap(text: str, at: u64) -> u64 { text.floor_char_boundary(std.num.min(at, text.len())) }
+
+pub fn next_grapheme(text: str, at: u64) -> u64 {
+    let p = snap(text, at)
+    if p >= text.len() { text.len() } else { std.text.cluster_in(text, p, text.len()).end }
+}
+
+pub fn prev_grapheme(text: str, at: u64) -> u64 {
+    let p = snap(text, at)
+    if p == 0 { 0 } else { std.text.prev_grapheme(text, p) }
+}
+
+/// The line holding `at`, without its line break.
+pub fn paragraph_at(text: str, at: u64) -> Span {
+    let p = snap(text, at)
+    let start = p
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    let end = p
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    Span { start, end }
+}
+
+pub fn is_line_start(text: str, at: u64) -> bool { at == 0 || (at <= text.len() && text.byte(at - 1) == '\n') }
+
+@derive(Copy, Eq) enum Class { Word, Space, Other }
+
+fn class_at(text: str, at: u64) -> Class {
+    let c = std.text.decode_char(text, at).c
+    if std.text.is_alphanumeric(c) || c == '_' { return .Word }
+    // An apostrophe between letters belongs to the word: don't, l’été.
+    if c == '\'' || c == 0x2019 {
+        let after = next_grapheme(text, at)
+        if at > 0 && after < text.len() {
+            let before = std.text.char_start_before(text, at)
+            if std.text.is_alphanumeric(std.text.decode_char(text, before).c)
+                && std.text.is_alphanumeric(std.text.decode_char(text, after).c) { return .Word }
+        }
+    }
+    if std.text.is_whitespace(c) { .Space } else { .Other }
+}
+
+/// End of the word at or after `at`.
+pub fn next_word(text: str, at: u64) -> u64 {
+    let p = snap(text, at)
+    while p < text.len() && !(class_at(text, p) is .Word) { p = next_grapheme(text, p) }
+    while p < text.len() && class_at(text, p) is .Word { p = next_grapheme(text, p) }
+    p
+}
+
+/// Start of the word at or before `at`.
+pub fn prev_word(text: str, at: u64) -> u64 {
+    let p = snap(text, at)
+    while p > 0 && !(class_at(text, prev_grapheme(text, p)) is .Word) { p = prev_grapheme(text, p) }
+    while p > 0 && class_at(text, prev_grapheme(text, p)) is .Word { p = prev_grapheme(text, p) }
+    p
+}
+
+/// What a double click selects: the run of like characters under `at`, within its line.
+pub fn word_at(text: str, at: u64) -> Span {
+    let line = paragraph_at(text, at)
+    if line.is_empty() { return line }
+    let p = snap(text, at)
+    if p >= line.end { p = prev_grapheme(text, line.end) }
+    let want = class_at(text, p)
+    let start = p
+    while start > line.start && class_at(text, prev_grapheme(text, start)) == want { start = prev_grapheme(text, start) }
+    let end = next_grapheme(text, p)
+    while end < line.end && class_at(text, end) == want { end = next_grapheme(text, end) }
+    Span { start, end }
+}
+
+pub fn word_count(text: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while true {
+        let (a, b) = std.text.next_word(text, at)
+        if a >= text.len() { return n }
+        n += 1
+        at = b
+    }
+    n
+}

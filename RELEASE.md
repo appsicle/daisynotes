@@ -16,7 +16,8 @@ app **and** the DMG) → tag `v$VERSION` → push the tag → create/replace the
 GitHub release with `DaisyNotes.dmg` + `DaisyNotes.zip`. The landing-page button
 (`releases/latest/download/DaisyNotes.dmg`) goes live the moment it finishes.
 
-Bump `version` in `Cargo.toml` first if this is a new version.
+Bump `version` in `blood/package.blood` and `VERSION` in `blood/src/app/state.blood` first if this
+is a new version (`package.sh` checks that they match).
 
 ## Why local, not CI
 
@@ -27,7 +28,7 @@ local keychain:
 2. a **notarytool keychain profile** — `daisynotes-notary` (preferred), or the
    legacy `muse-notary` (fallback from before the Muse → Daisy Notes rename).
 
-CI (`.github/workflows/release.yml`, `macos-14`) has neither, so there it
+CI (`.github/workflows/release.yml`, `macos-15`) has neither, so there it
 **ad-hoc signs and skips notarization on purpose.** Two lanes:
 
 | Trigger        | Who builds                       | Signature                 | Becomes `releases/latest`? |
@@ -35,10 +36,8 @@ CI (`.github/workflows/release.yml`, `macos-14`) has neither, so there it
 | push to `main` | CI                               | ad-hoc (testing only)     | no — it's a `--prerelease` |
 | `v*` tag       | **you, locally** via `release.sh`| Developer ID + notarized  | yes                        |
 
-`release.sh` creates the notarized release *before* pushing the tag, so when CI
-sees the tag it finds the release already exists and leaves its assets alone. A
-`v*` tag pushed **without** running `release.sh` first makes CI fall back to an
-ad-hoc stable release — avoid that.
+CI ignores version tags. The local release script checks both notarization
+tickets and Sparkle signing before it pushes the tag.
 
 ## One-time setup on a new machine
 
@@ -100,7 +99,4 @@ Info.plist as `SUPublicEDKey`):
 third_party/Sparkle/bin/generate_keys   # prints SUPublicEDKey; stores the private key in the keychain
 ```
 
-Local testing: `DAISYNOTES_UPDATE_BASELINE=0.1.1 cargo run` makes the dev build
-read the real feed as "newer" so the update pill/Settings light up without
-faking a release. The in-app pill/Settings check is a plain appcast fetch; the
-actual download → verify → install → relaunch is Sparkle's.
+Sparkle only runs inside the packaged app. Checking, downloading, installing and relaunching are all its own.

@@ -3,95 +3,65 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DaisyNotes — the private notes app with a friend between the lines</title>
-<meta name="description" content="A private notes app with a friend between the lines: an on-device AI that reads as you write and answers in the margin. Free, open source, and it never leaves your Mac.">
+<title>Daisy Notes: discover as you write</title>
+<meta name="description" content="Discover poems, essays and photos as you write on Mac. Free and open source.">
 <meta name="color-scheme" content="light">
-<link rel="icon" type="image/png" href="/src/daisynotes-icon-128.png">
-<meta property="og:title" content="DaisyNotes — the private notes app with a friend between the lines">
-<meta property="og:description" content="A private AI reads along as you write and answers in the margin. Free, open source, 100% on your Mac.">
+<link rel="icon" type="image/png" href="./src/daisynotes-icon-128.png">
+<meta property="og:title" content="Daisy Notes: discover as you write">
+<meta property="og:description" content="Discover poems, essays and photos as you write on Mac.">
+<meta property="og:image" content="./src/meadow-day.jpg">
 <meta property="og:type" content="website">
-<link rel="stylesheet" href="/src/style.css">
+<link rel="stylesheet" href="./src/style.css">
 </head>
 <body>
-<!-- Ambient anime daisy meadow, anchored to the bottom behind everything. -->
-<div class="meadow" aria-hidden="true"></div>
-<div id="app">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <g id="petals">
+      <g id="p3"><rect x="-4.6" y="-26" width="9.2" height="20" rx="4.6"/><rect x="-4.6" y="-26" width="9.2" height="20" rx="4.6" transform="rotate(30)"/><rect x="-4.6" y="-26" width="9.2" height="20" rx="4.6" transform="rotate(60)"/></g>
+      <use href="#p3" transform="rotate(90)"/><use href="#p3" transform="rotate(180)"/><use href="#p3" transform="rotate(270)"/>
+    </g>
+    <g id="daisy"><use href="#petals" class="petals"/><circle r="8.6" class="heart"/></g>
+  </defs>
+</svg>
 
-<nav class="absolute inset-x-0 top-0 z-10 flex items-center justify-between gap-3 px-4 pt-6 sm:px-14">
-  <a href="#"
-     class="flex shrink-0 items-center gap-2 whitespace-nowrap text-[20px] font-medium tracking-tight text-ink sm:gap-2.5 sm:text-[22px]">
-    <img src="/src/daisynotes-icon-128.png" alt="" width="28" height="28"
-         class="h-7 w-7 rounded-[7px] sm:h-[30px] sm:w-[30px] sm:rounded-[8px]">
-    <span class="hidden sm:inline">Daisy Notes</span>
-  </a>
-  <div class="flex shrink-0 items-center gap-1 text-sm sm:gap-2">
-    <a href="./open-source.html"
-       class="whitespace-nowrap rounded-full px-3 py-2 text-ink-2 transition-colors hover:text-ink sm:px-4">Open Source</a>
-    <a href="https://github.com/appsicle/daisynotes/releases/latest/download/DaisyNotes.dmg"
-       class="whitespace-nowrap rounded-full px-3 py-2 text-accent transition-colors hover:text-accent-strong sm:px-4">Download</a>
-  </div>
-</nav>
 
-<!-- ── Hero (centered) + download, sitting above the demo ──────────── -->
-<header class="hero">
-  <h1 class="text-balance text-[clamp(34px,4.6vw,58px)] leading-[1.08] tracking-[-0.022em] text-ink">
-    The private notes app<br>
-    with a <span class="text-accent">friend</span> between the lines.
-  </h1>
-
-  <p class="mx-auto mt-5 max-w-[32em] text-pretty text-[clamp(15px,0.8vw+12px,18px)] leading-[1.55] text-ink-2">
-    A private AI reads along as you write, and responds in the margin.
-  </p>
-
-  <div class="mt-8">
-    <a href="https://github.com/appsicle/daisynotes/releases/latest/download/DaisyNotes.dmg"
-       class="inline-flex items-center gap-2.5 rounded-xl bg-accent px-7 py-3.5 text-base text-white shadow-[0_10px_30px_-10px] shadow-accent/60 transition-transform duration-300 hover:-translate-y-0.5">
-      <svg width="18" height="18" viewBox="0 0 384 512" aria-hidden="true" class="h-[18px] w-[18px] -translate-y-px fill-current">
-        <path d="M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.8-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5q0 39.3 14.4 81.2c12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"/>
-      </svg>
-      Download for macOS
-    </a>
-  </div>
-
-  <div class="mt-6 flex flex-wrap items-center justify-center gap-x-8 gap-y-2 text-sm text-ink-2">
-    <span>Free forever</span>
-    <span>100% local AI</span>
-    <span>Open source</span>
-  </div>
-</header>
-
-<!-- ── The live demo — laptop aspect, half above the fold, half below ── -->
-<div class="flex justify-center px-6 pb-[clamp(56px,9vh,120px)]">
-  <div class="window" role="img"
-       aria-label="The DaisyNotes app: as you write, a passage is highlighted with a laughing reaction and a small note appears in the margin.">
-    <div class="titlebar"><span class="light"></span><span class="light"></span><span class="light"></span></div>
-    <div class="sheet">
-      <div class="rail">
-        <div class="row sel"><span>migration essay</span><span class="age">now</span></div>
-        <div class="row"><span>tuesday, mostly rain</span><span class="age">2h</span></div>
-        <div class="row"><span>chem 142, buffers</span><span class="age">1d</span></div>
-        <div class="row"><span>letter to june</span><span class="age">4d</span></div>
-        <div class="row settings"><span>settings</span></div>
-      </div>
-      <div class="paper">
-        <p class="entry-date">THURSDAY, JUNE 11</p>
-        <div class="entry">
-          <p>The monarchs don't learn the route. No single butterfly survives the
-          whole migration, it takes four generations to get back north,
-          <span class="hl">which means every monarch is finishing a trip it never started.<span class="badge">😂</span></span></p>
-          <p>I keep thinking about what else works like that. Languages, maybe.
-          Family recipes<span class="caret"></span></p>
-        </div>
-        <div class="mcard">
-          <div class="tone"><span>a thought</span><span>×</span></div>
-          <div class="body">Grad students and cathedral masons would like a word.
-          <span class="q">Is the essay about butterflies, or about inheritance?</span></div>
-        </div>
-      </div>
+<main class="hero" id="top">
+  <div class="scene" aria-hidden="true"></div>
+  <nav aria-label="Main">
+    <a class="logo" href="#top"><svg viewBox="-30 -30 60 60" aria-hidden="true"><use href="#daisy"/></svg>Daisy Notes</a>
+    <a class="quiet" href="./open-source.html">How it’s made</a>
+  </nav>
+  <div class="lead">
+    <h1>A journal for <em>the curious.</em></h1>
+    <p>As you write, Daisy finds poems, essays, and photos<br class="wide"> that fit the moment.</p>
+    <div class="actions">
+      <a class="get" href="https://github.com/appsicle/daisynotes/releases/latest/download/DaisyNotes.dmg">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3q0 1 1 1h14q1 0 1-1v-3"/></svg>
+        Get it for Mac
+      </a>
+      <button type="button" class="watch" aria-haspopup="dialog" aria-controls="film">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M6 5c0-1.55 1.4-2.25 2.7-1.5l12 7c1.2.72 1.2 2.28 0 3l-12 7C7.4 21.25 6 20.55 6 19Z"/></svg>
+        Watch film <span>0:19</span>
+      </button>
     </div>
+    <small>Free for Apple silicon Macs</small>
   </div>
-</div>
+</main>
 
-</div>
+<dialog id="film" aria-label="Daisy Notes launch film">
+  <button type="button" class="close" aria-label="Close film" autofocus>
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M6 18 18 6"/></svg>
+  </button>
+  <canvas width="1440" height="810" role="img" aria-label="A Sunday journal entry about trying to make Grandma’s scallion pancakes. A recipe and a tip for flaky layers bring back a memory of her little bowl of flour and oil."></canvas>
+  <img hidden alt="" src="/scallion-pancakes.jpg">
+  <audio preload="none" src="/sunday.m4a"></audio>
+  <div class="controls">
+    <button class="play">Play</button>
+    <input type="range" min="0" max="19" step="0.01" value="0" aria-label="Film position in seconds">
+    <button class="mute">Mute</button>
+  </div>
+  <a hidden class="fallback" href="./daisy-notes.mp4">Watch the MP4</a>
+</dialog>
+<script type="module" src="./src/main.js"></script>
 </body>
 </html>

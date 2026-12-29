@@ -1,0 +1,625 @@
+/// Drawing the window. Reads the state, changes nothing.
+namespace daisynotes.app
+
+/// Font slots: the note's own four, then the interface's.
+pub const FACE_NOTE: u8 = 16
+pub const FACE_UI: u8 = 20
+pub const FACE_SOURCE: u8 = 21
+
+fn font(size: f32) -> ui.Font { ui.Font.sized(size, FACE_UI) }
+fn note_font(size: f32, face: u32) -> ui.Font { ui.Font.sized(size, FACE_NOTE + face.to_u8()) }
+
+fn txt(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color) {
+    v.text(key, text, v.style(ui.Style { font: font(size), color: .Some(color) }))
+}
+
+/// One line that fades out when it is too long for `w`.
+fn line_of(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, color: ui.Color) {
+    let f = font(size)
+    let out = text
+    if v.measure_text(text, f) > w {
+        let n = text.len()
+        let lo: u64 = 0
+        while lo < n {
+            let mid = text.floor_char_boundary((lo + n + 1) / 2)
+            if mid <= lo { break }
+            if v.measure_text("${text[0..mid]}…", f) <= w { lo = mid } else { n = mid - 1 }
+        }
+        out = "${text[0..text.floor_char_boundary(lo)].trim().trim_matches(".,;:")}…"
+    }
+    v.text_box(key, out, .Fixed(w), .Hug, v.style(ui.Style { font: f, color: .Some(color) }))
+}
+
+/// A child placed at a point inside a stack.
+fn at(x: f32, y: f32, w: ui.Sizing, h: ui.Sizing) -> ui.Box { ui.Box { w, h, pad: ui.Insets { left: x, top: y } } }
+
+fn button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, on: bool, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 8.0
+        bg: .Some(if on { p.accent.with_alpha(0.16) } else { p.ink.with_alpha(0.0) })
+        hover_bg: .Some(if on { p.accent.with_alpha(0.22) } else { p.ink.with_alpha(0.07) })
+        pressed_bg: .Some(p.ink.with_alpha(0.12))
+    })
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("i", symbol, 18.0, 14.0, 1, .Color { color: if on { p.accent } else { p.ink2 } })
+    }
+    v.describe_label(label)
+}
+
+/// A text button. `strong` fills it with the accent.
+fn pill(mut v: ui.View<Msg>, key: str, label: str, strong: bool, p: Palette, move msg: Msg) {
+    let on_accent = if p.dark { p.bg } else { ui.Color.from_rgb(0xffffff, 1.0) }
+    let st = v.style(ui.Style {
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 7.0)
+        font: font(13.0)
+        color: .Some(if strong { on_accent } else { p.ink })
+        bg: .Some(if strong { p.accent } else { p.ink.with_alpha(0.06) })
+        hover_bg: .Some(if strong { ui.Color.mix_srgb(p.accent, p.ink, 0.12) } else { p.ink.with_alpha(0.11) })
+        pressed_bg: .Some(if strong { ui.Color.mix_srgb(p.accent, p.ink, 0.22) } else { p.ink.with_alpha(0.16) })
+    })
+    v.button_box(key, label, .Hug, .Fixed(32.0), st, move msg)
+}
+
+fn card(mut v: ui.View<Msg>, p: Palette, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        radius, corners: .Squircle, bg: .Some(p.surface), border_w: 1.0, border: .Some(p.line)
+        shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: if p.dark { 0.4 } else { 0.12 }
+    })
+}
+
+fn age(ms: i64, now: i64) -> str {
+    let m = std.num.max(now - ms, 0) / 60_000
+    if m < 1 { "now" } else if m < 60 { "${m}m" } else if m < 1_440 { "${m / 60}h" } else if m < 10_080 { "${m / 1_440}d" } else if m < 525_600 { "${m / 10_080}w" } else { "${m / 525_600}y" }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = s.palette()
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            if s.side_w() > 0.0 { sidebar(s, p, mut v) }
+            page(s, p, mut v)
+            if s.web_w() > 0.0 { discoveries(s, p, mut v) }
+        }
+        match s.panel {
+            .None => {}
+            .Open => switcher(s, p, mut v)
+            .Settings => settings(s, p, mut v)
+            .Trash => trash(s, p, mut v)
+        }
+        if s.toast is .Some(t) { toast(s, t, p, mut v) }
+    }
+    if !(s.panel is .None) { v.key(.Escape, ui.Mods {}, .Do(.Escape)) }
+}
+
+fn sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.side) })
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, style: st }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(BAR_H), align: .Center, pad: ui.Insets { right: 10.0 }, gap: 2.0 }) { mut v =>
+            v.space()
+            button(mut v, "hide", "sidebar.left", "Hide sidebar", false, p, .Do(.Sidebar))
+            button(mut v, "new", "square.and.pencil", "New note", false, p, .Do(.New))
+        }
+        let look = v.style(ui.Style { radius: 9.0, bg: .Some(p.ink.with_alpha(0.05)), hover_bg: .Some(p.ink.with_alpha(0.08)), pad: ui.Insets.xy(10.0, 0.0) })
+        v.row("search-pad", ui.Box { pad: ui.Insets.xy(12.0, 2.0) }) { mut v =>
+            v.row("search", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, style: look }) { mut v =>
+                v.on_click(.Do(.Open))
+                v.system_symbol("i", "magnifyingglass", 14.0, 12.0, 1, .Color { color: p.ink3 })
+                txt(mut v, "t", "Search", 13.0, p.ink3)
+                v.space()
+                txt(mut v, "k", "⌘K", 12.0, p.ink3)
+            }
+            v.describe_label("Search notes")
+        }
+        // Realize only rows in the viewport, plus a row at the bottom.
+        let count = s.entries.len()
+        let first = std.num.min((s.list_y / ROW_H).to_u64(), count)
+        let end = std.num.min(count, first + (s.h / ROW_H).to_u64() + 2)
+        let shown = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - s.list_y, count, sticky: .None }
+        v.list("list", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 8.0) }, shown) { mut v =>
+            for i in first..end { note_row(s, s.entries[i], i, p, mut v) }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+            if e.kind is .Wheel { dy, .. } { .Send(.ListWheel(dy)) } else { .Pass }
+        }
+        sidebar_tools(p, mut v)
+    }
+}
+
+fn note_row(s: State, e: daisynotes.store.Entry, i: u64, p: Palette, mut v: ui.View<Msg>) {
+    let open = e.id == s.id
+    let st = v.style(ui.Style {
+        radius: 10.0, corners: .Squircle
+        bg: .Some(if open { p.surface } else { p.ink.with_alpha(0.0) })
+        hover_bg: .Some(if open { p.surface } else { p.ink.with_alpha(0.045) })
+        border_w: 1.0, border: .Some(if open { p.line } else { p.line.with_alpha(0.0) })
+    })
+    v.row_ix(i, ui.Box { h: .Fixed(ROW_H), style: st, gap: 10.0, align: .Center, pad: ui.Insets.xy(9.0, 8.0) }) { mut v =>
+        v.on_click(.OpenNote(e.id.clone()))
+        v.system_symbol("d", "doc.text", 22.0, 14.0, 1, .Color { color: p.ink3 })
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            let blank = e.title.is_empty()
+            let row_w = SIDE_W - 16.0 - 18.0 - 32.0
+            v.row("t", ui.Box { align: .Center }) { mut v =>
+                line_of(mut v, "title", if blank { "New note" } else { e.title }, row_w - 34.0, 14.0, if blank { p.ink3 } else { p.ink })
+                v.space()
+                txt(mut v, "age", age(e.touched_ms, s.wall), 11.0, p.ink3)
+            }
+            line_of(mut v, "p", if e.preview.is_empty() { "No more words yet" } else { e.preview }, row_w, 12.0, p.ink3)
+        }
+    }
+    v.on_right_click(.Delete(e.id.clone()))
+    v.describe_label(if e.title.is_empty() { "New note" } else { e.title })
+}
+
+fn sidebar_tools(p: Palette, mut v: ui.View<Msg>) {
+    v.row("tools", ui.Box { h: .Fixed(56.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        button(mut v, "gear", "gearshape", "Settings", false, p, .Do(.Settings))
+        v.space()
+        button(mut v, "trash", "trash", "Recently deleted", false, p, .Do(.Trash))
+    }
+}
+
+fn ink_color(i: daisynotes.core.Ink, p: Palette) -> ui.Color {
+    match i { .Default => p.ink, .Rose => p.accent, .Lavender => p.lavender, .Moss => p.moss }
+}
+
+fn page(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("page", ui.Box { h: .Fill, style: clip }) { mut v =>
+        paint_page(s, p, mut v)
+        // Everything placed over the page comes after the painting.
+        let x = s.column_x()
+        for i in s.ed.layout.para_at_y(s.ed.scroll - daisynotes.page.TOP)..s.ed.layout.paras.len() {
+            let q = s.ed.layout.paras[i]
+            let y = daisynotes.page.TOP + q.y - s.ed.scroll
+            if y + q.h < 0.0 { continue }
+            if y > s.h { break }
+            if q.image is .Some(b) && s.images.lookup(b.id) is .Some(raw) {
+                let w = if s.ed.picture == .Some(q.start) { s.ed.picture_w ?? q.image_w } else { q.image_w }
+                v.col_ix(q.start, at(x, y + daisynotes.page.IMAGE_GAP, .Hug, .Hug)) { mut v =>
+                    v.image_styled("img", ui.Size.new(w, w * q.image_h / q.image_w), ui.ImageId { raw }, v.style(ui.Style { radius: 6.0, clip_children: true }))
+                }
+            }
+        }
+        chrome(s, p, mut v)
+        if s.ed.has_selection() && !s.ed.dragging && s.find is .None && s.locked.is_empty() { format_bar(s, p, mut v) }
+        if s.find is .Some(q) { find_bar(s, q, p, mut v) }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, clicks } => if button is .Left { .Send(.Down { x: e.x, y: e.y, clicks, shift: e.mods.shift }) } else { .Pass }
+            .Move => if s.ed.dragging || s.ed.picture_w is .Some(_) { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.Up)
+            .Wheel { dy, .. } => .Send(.Wheel(dy))
+            .Text { text } => .Send(.Text(text))
+            .Composing { text, .. } => .Send(.Composing(text))
+            .Focus => .Send(.Focused(true))
+            .Blur => .Send(.Focused(false))
+            .Key { key, .. } => page_key(key, e.mods)
+            _ => .Pass
+        }
+    }
+    v.describe_label("Note")
+}
+
+/// Command shortcuts belong to the menus; everything else is for the page.
+fn page_key(key: ui.KeyIn, m: ui.Mods) -> ui.Reply<Msg> {
+    if m.cmd && key is .Char { ch } {
+        return match ch {
+            'z' | 'Z' => .Send(.Do(if m.shift { .Redo } else { .Undo }))
+            'x' if !m.shift => .Send(.Do(.Cut))
+            'c' if !m.shift => .Send(.Do(.Copy))
+            'v' | 'V' => .Send(.Do(if m.shift { .PastePlain } else { .Paste }))
+            'a' => .Send(.Do(.SelectAll))
+            'b' => .Send(.Do(.Bold))
+            'i' => .Send(.Do(.Italic))
+            'u' => .Send(.Do(.Underline))
+            '=' | '+' => .Send(.Do(.Bigger))
+            '-' => .Send(.Do(.Smaller))
+            _ => .Pass
+        }
+    }
+    if key is .Char { .. } && !m.ctrl { return .Pass }
+    if key is .F { .. } | .Hotkey { .. } | .Insert { return .Pass }
+    .Send(.Key { key, mods: m })
+}
+
+/// Fill a box given in the page's own space, whose origin is at `o`.
+fn rect(mut v: ui.View<Msg>, o: ui.canvas.Pt, b: daisynotes.page.Box, c: ui.Color, r: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(o.x + b.x, o.y + b.y, b.w, b.h), fill: c, radius: r })
+}
+
+fn paint_page(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let x = s.column_x()
+    let l = s.ed.layout
+    let top = s.ed.scroll - daisynotes.page.TOP
+    let text = s.ed.doc.text
+    let o = ui.canvas.Pt.new(x, -top)
+
+    for b in s.boxes.hits { rect(mut v, o, b.1, p.accent.with_alpha(if b.0 == s.hit { 0.45 } else { 0.18 }), 3.0) }
+    for b in s.boxes.selected { rect(mut v, o, b, p.select, 3.0) }
+
+    if s.ed.doc.is_empty() && s.ed.composing.is_empty() && s.locked.is_empty() {
+        let _ = v.paint_text("Start anywhere.", ui.PaintText { at: ui.Rect.new(x, -top, 400.0, s.ed.doc.voice.size * daisynotes.page.LEADING), color: p.ink3.with_alpha(0.7), font: note_font(s.ed.doc.voice.size, 2) })
+    }
+    let _ = v.paint_text(s.date, ui.PaintText { at: ui.Rect.new(x, daisynotes.page.TOP - 40.0 - s.ed.scroll, 400.0, 20.0), color: p.ink3, font: font(13.0) })
+
+    let i = l.para_at_y(top)
+    while i < l.paras.len() {
+        let q = l.paras[i]
+        i += 1
+        let y = q.y - top
+        if y > s.h { break }
+        // Focus mode leaves only the paragraph being written in full ink.
+        let here = s.ed.head >= q.start && s.ed.head <= q.start + q.len
+        let fade = if s.focus_mode && !here { 0.32 } else { 1.0 }
+        let done = q.block is .Some(b) && b.done
+        if q.block is .Some(b) { marker(b, q, x, y, fade, p, mut v) }
+        for k in 0..q.lines.len() {
+            let ly = y + q.pad + k.to_f32() * q.line_h
+            if ly + q.line_h < 0.0 || ly > s.h { continue }
+            for g in q.lines[k].segs {
+                let c = ink_color(g.style.ink, p).scale_alpha(if done { 0.45 } else { fade })
+                let _ = v.paint_text(text[q.start + g.start..q.start + g.end], ui.PaintText { at: ui.Rect.new(x + q.inset + g.x, ly, g.w + 8.0, q.line_h), color: c, font: note_font(q.size, daisynotes.page.face_of(g.style)) })
+                if g.style.underline { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + q.inset + g.x, ly + q.line_h * 0.5 + q.size * 0.5, g.w, 1.0), fill: c }) }
+                if g.style.strike || done { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + q.inset + g.x, ly + q.line_h * 0.5 + q.size * 0.08, g.w, 1.0), fill: c }) }
+            }
+        }
+    }
+
+    let c = s.boxes.caret
+    if !s.ed.composing.is_empty() {
+        let f = note_font(s.ed.doc.voice.size, 0)
+        let w = v.measure_text(s.ed.composing, f)
+        rect(mut v, o, daisynotes.page.Box { w: w + 4.0, ..c }, p.bg, 0.0)
+        rect(mut v, o, daisynotes.page.Box { y: c.y + c.h - 4.0, w, h: 1.5, ..c }, p.accent, 0.0)
+        let _ = v.paint_text(s.ed.composing, ui.PaintText { at: ui.Rect.new(x + c.x, c.y - top, w + 8.0, c.h), color: p.ink, font: f })
+    } else if s.page_focused && s.focused && s.caret_on && s.panel is .None && s.ed.picture is .None && s.locked.is_empty() {
+        let tall = std.num.min(c.h, s.ed.doc.voice.size * 1.35 * (c.h / (s.ed.doc.voice.size * daisynotes.page.LEADING)))
+        rect(mut v, o, daisynotes.page.Box { x: c.x - 1.0, y: c.y + (c.h - tall) / 2.0, w: 2.0, h: tall }, p.accent, 1.0)
+    }
+    if s.ed.picture is .Some(start) {
+        let q = l.paras[l.para_at(start)]
+        let w = (s.ed.picture_w ?? q.image_w) + 6.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 3.0, q.y - top + daisynotes.page.IMAGE_GAP - 3.0, w, w * q.image_h / q.image_w + 4.0), fill: ui.Color.clear(), radius: 9.0, border_w: 2.0, border_color: p.accent })
+    }
+}
+
+fn marker(b: daisynotes.core.Block, q: daisynotes.page.Para, x: f32, y: f32, fade: f32, p: Palette, mut v: ui.View<Msg>) {
+    let left = x + q.inset - daisynotes.page.GUTTER
+    let mid = y + q.line_h / 2.0
+    match b.kind {
+        .Bullet => {
+            let r: f32 = 5.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + 8.0, mid - r / 2.0, r, r), fill: p.ink2.scale_alpha(fade), radius: if b.indent % 2 == 0 { r / 2.0 } else { 1.0 } })
+        }
+        .Number => {
+            let f = ui.Font.aligned(q.size * 0.92, FACE_NOTE, .Right)
+            let _ = v.paint_text("${q.ordinal}.", ui.PaintText { at: ui.Rect.new(left - 14.0, y, daisynotes.page.GUTTER + 8.0, q.line_h), color: p.ink2.scale_alpha(fade), font: f })
+        }
+        .Todo => {
+            let r: f32 = 16.0
+            let at = ui.Rect.new(left + 2.0, mid - r / 2.0, r, r)
+            if b.done {
+                let _ = v.paint_rect(ui.PaintRect { at, fill: p.accent, radius: 5.0 })
+                let _ = v.paint_text("✓", ui.PaintText { at: ui.Rect.new(at.x, at.y, r, r), color: p.bg, font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center) })
+            } else {
+                let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: 5.0, border_w: 1.5, border_color: p.ink3.scale_alpha(fade) })
+            }
+        }
+        _ => {}
+    }
+}
+
+fn chrome(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(p.bg.with_alpha(if s.ed.scroll > 30.0 { 0.94 } else { 0.0 })) })
+    let lead = if s.side_w() > 0.0 { 12.0 } else { 84.0 }
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 4.0, style: bar, pad: ui.Insets { left: lead, right: 14.0 } }) { mut v =>
+        if s.side_w() == 0.0 {
+            button(mut v, "show", "sidebar.left", "Show sidebar", false, p, .Do(.Sidebar))
+            if !s.focus_mode { button(mut v, "new", "square.and.pencil", "New note", false, p, .Do(.New)) }
+        }
+        v.space()
+        if !s.focus_mode {
+            if s.page_w() > 380.0 {
+                button(mut v, "small", "textformat.size.smaller", "Smaller text", false, p, .Do(.Smaller))
+                button(mut v, "big", "textformat.size.larger", "Larger text", false, p, .Do(.Bigger))
+            }
+            button(mut v, "theme", if s.dark { "sun.max" } else { "moon" }, if s.dark { "Day" } else { "Night" }, false, p, .Do(.Theme))
+            if s.web_w() == 0.0 {
+                v.row("discover", ui.Box { w: .Fixed(34.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Web(.Toggle))
+                    daisy(mut v, "d", 24.0, PETALS, p, false)
+                }
+                v.describe_label("Show discoveries")
+            }
+        }
+    }
+    if !s.locked.is_empty() {
+        v.row("locked", at(s.column_x(), daisynotes.page.TOP, .Hug, .Hug)) { mut v =>
+            v.row("c", ui.Box { w: .Fixed(s.column_w()), style: card(mut v, p, 12.0), pad: ui.Insets.all(16.0) }) { mut v => txt(mut v, "t", s.locked, 14.0, p.ink) }
+        }
+    }
+}
+
+fn format_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let a = s.boxes.selected
+    if a.is_empty() { return }
+    let w: f32 = 358.0
+    let y = a[0].y + daisynotes.page.TOP - s.ed.scroll - 52.0
+    if y < BAR_H - 20.0 { y = a[a.len() - 1].y + a[a.len() - 1].h + daisynotes.page.TOP - s.ed.scroll + 10.0 }
+    if y < BAR_H || y > s.h - 50.0 { return }
+    let x = std.num.clamp(s.column_x() + a[0].x + a[0].w / 2.0 - w / 2.0, 12.0, std.num.max(s.page_w() - w - 12.0, 12.0))
+    let now = s.ed.style_now()
+    let kind = s.ed.doc.block_at(daisynotes.core.paragraph_at(s.ed.doc.text, s.ed.selection().start).start)
+    v.col("format", at(x, y, .Hug, .Hug)) { mut v =>
+        v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(42.0), align: .Center, gap: 2.0, style: card(mut v, p, 12.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            button(mut v, "b", "bold", "Bold", now.bold, p, .Do(.Bold))
+            button(mut v, "i", "italic", "Italic", now.italic, p, .Do(.Italic))
+            button(mut v, "u", "underline", "Underline", now.underline, p, .Do(.Underline))
+            button(mut v, "s", "strikethrough", "Strikethrough", now.strike, p, .Do(.Strike))
+            divider(mut v, "d1", p)
+            button(mut v, "h", "textformat.size", "Heading", kind is .Some(b) && b.kind is .Heading, p, .Do(.Heading))
+            button(mut v, "l", "list.bullet", "Bullets", kind is .Some(b) && b.kind is .Bullet, p, .Do(.Bullets))
+            button(mut v, "t", "checklist", "Checkboxes", kind is .Some(b) && b.kind is .Todo, p, .Do(.Todo))
+            divider(mut v, "d2", p)
+            for ink in [daisynotes.core.Ink.Default, .Rose, .Lavender, .Moss] {
+                let c = ink_color(ink, p)
+                let k = "ink-$ink"
+                let hold = v.style(ui.Style { radius: 8.0, bg: .Some(p.ink.with_alpha(0.0)), hover_bg: .Some(p.ink.with_alpha(0.07)) })
+                v.row(k, ui.Box { w: .Fixed(26.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: hold }) { mut v =>
+                    v.on_click(.Ink(ink))
+                    v.rect("c", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(c), border_w: if now.ink == ink { 2.0 } else { 0.0 }, border: .Some(p.ink.with_alpha(0.35)) }) })
+                }
+                v.describe_label("Ink $ink")
+            }
+        }
+    }
+}
+
+fn divider(mut v: ui.View<Msg>, key: str, p: Palette) {
+    v.row(key, ui.Box { w: .Fixed(9.0), h: .Fixed(20.0), justify: .Center }) { mut v => v.rect("l", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) }) }
+}
+
+fn field_style(mut v: ui.View<Msg>, p: Palette, size: f32, empty: bool) -> ui.StyleId {
+    v.style(ui.Style { font: font(size), color: .Some(if empty { p.ink3 } else { p.ink }), caret_ink: .Some(p.accent), bg: .Some(p.ink.with_alpha(0.0)), border: .Some(p.ink.with_alpha(0.0)) })
+}
+
+fn find_bar(s: State, q: str, p: Palette, mut v: ui.View<Msg>) {
+    v.row("find", at(s.page_w() - 356.0, BAR_H + 4.0, .Hug, .Hug)) { mut v =>
+        v.row("bar", ui.Box { w: .Fixed(340.0), h: .Fixed(42.0), align: .Center, gap: 2.0, style: card(mut v, p, 12.0), pad: ui.Insets { left: 10.0, right: 6.0 } }) { mut v =>
+            v.field("q", "Find in note", q, ui.FieldSpec { style: field_style(mut v, p, 14.0, q.is_empty()) }) { move t => .FindText(move t) }
+            v.on_key(.Enter, ui.Mods {}, .Do(.FindNext))
+            v.on_key(.Enter, ui.Mods { shift: true }, .Do(.FindPrev))
+            v.on_key(.Escape, ui.Mods {}, .Do(.Escape))
+            txt(mut v, "n", if q.is_empty() { "" } else if s.hits.is_empty() { "None" } else { "${s.hit + 1} of ${s.hits.len()}" }, 12.0, p.ink3)
+            button(mut v, "up", "chevron.up", "Previous", false, p, .Do(.FindPrev))
+            button(mut v, "down", "chevron.down", "Next", false, p, .Do(.FindNext))
+            button(mut v, "x", "xmark", "Close", false, p, .Do(.Escape))
+        }
+    }
+}
+
+/// A sheet over everything. Clicking outside closes it.
+fn sheet(s: State, p: Palette, w: f32, top: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let veil = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, if p.dark { 0.45 } else { 0.16 })), overlay: true })
+    v.stack("veil", ui.Box { h: .Fill, style: veil }) { mut v =>
+        v.on_click(.Do(.Escape))
+        v.col("place", at((s.w - w) / 2.0, top, .Hug, .Hug)) { mut v =>
+            v.col("sheet", ui.Box { w: .Fixed(w), style: card(mut v, p, 18.0) }) { mut v => body(mut v) }
+            // Clicks on the sheet itself stay here.
+            v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Take }
+        }
+    }
+}
+
+fn switcher(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let w = std.num.min(580.0, s.w - 40.0)
+    sheet(s, p, w, 96.0, mut v) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(56.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            v.system_symbol("i", "magnifyingglass", 18.0, 16.0, 1, .Color { color: p.ink3 })
+            v.field("q", "Find a note, or start one", s.query, ui.FieldSpec { style: field_style(mut v, p, 17.0, s.query.is_empty()), h: .Fixed(40.0) }) { move t => .Query(move t) }
+            v.on_key(.Up, ui.Mods {}, .Pick(-1))
+            v.on_key(.Down, ui.Mods {}, .Pick(1))
+            v.on_key(.Enter, ui.Mods {}, .PickEnter)
+            v.on_key(.Escape, ui.Mods {}, .Do(.Escape))
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        v.col("rows", ui.Box { pad: ui.Insets.all(8.0), gap: 1.0 }) { mut v =>
+            let n = std.num.min(s.found.len(), 8)
+            // Keep the picked row among the eight shown.
+            let from = if s.pick >= 8 { s.pick - 7 } else { 0 }
+            for k in 0..n {
+                let i = from + k
+                if i >= s.found.len() { break }
+                let e = s.found[i]
+                let on = i == s.pick
+                let st = v.style(ui.Style { radius: 10.0, corners: .Squircle, bg: .Some(if on { p.accent.with_alpha(0.13) } else { p.ink.with_alpha(0.0) }), hover_bg: .Some(p.ink.with_alpha(0.05)) })
+                v.row_ix(i, ui.Box { style: st, align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                    v.on_click(.OpenNote(e.id.clone()))
+                    v.system_symbol("d", "doc.text", 24.0, 15.0, 1, .Color { color: p.ink3 })
+                    v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+                        line_of(mut v, "a", if e.title.is_empty() { "New note" } else { e.title }, w - 130.0, 14.0, p.ink)
+                        line_of(mut v, "b", if e.preview.is_empty() { "No more words yet" } else { e.preview }, w - 130.0, 12.0, p.ink3)
+                    }
+                    txt(mut v, "age", age(e.touched_ms, s.wall), 12.0, p.ink3)
+                }
+            }
+            if s.found.is_empty() {
+                v.col("none", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.all(26.0) }) { mut v =>
+                    daisy(mut v, "d", 44.0, 1, p, false)
+                    txt(mut v, "t", if s.query.trim().is_empty() { "No notes yet" } else { "Nothing has those words. Press Return to start a note with them." }, 14.0, p.ink2)
+                }
+            }
+        }
+    }
+}
+
+fn section(mut v: ui.View<Msg>, key: str, title: str, p: Palette, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        txt(mut v, "title", title, 13.0, p.ink3)
+        body(mut v)
+    }
+}
+
+/// One choice out of a few, side by side.
+fn choice(mut v: ui.View<Msg>, key: str, label: str, on: bool, face: ui.Font, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), font: face
+        color: .Some(if on { p.accent } else { p.ink })
+        bg: .Some(if on { p.accent.with_alpha(0.13) } else { p.ink.with_alpha(0.05) })
+        hover_bg: .Some(if on { p.accent.with_alpha(0.18) } else { p.ink.with_alpha(0.09) })
+    })
+    v.button_box(key, label, .Hug, .Fixed(32.0), st, move msg)
+    v.describe_radio(on)
+}
+
+fn settings(s: State, p: Palette, mut v: ui.View<Msg>) {
+    sheet(s, p, 560.0, std.num.max((s.h - 640.0) / 2.0, 24.0), mut v) { mut v =>
+        v.col("in", ui.Box { gap: 24.0, pad: ui.Insets.all(26.0) }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                txt(mut v, "t", "Settings", 20.0, p.ink)
+                v.space()
+                button(mut v, "x", "xmark", "Close", false, p, .Do(.Escape))
+            }
+            section(mut v, "type", "This note", p) { mut v =>
+                v.row("fam", ui.Box { gap: 6.0 }) { mut v =>
+                    for f in [(daisynotes.core.Family.Literata, "Literata"), (.Inter, "Inter"), (.Quattro, "Quattro"), (.Mono, "Mono")] {
+                        choice(mut v, f.1, f.1, s.ed.doc.voice.family == f.0, font(13.0), p, .Family(f.0))
+                    }
+                }
+                v.row("wt", ui.Box { gap: 6.0 }) { mut v =>
+                    for w in [(300u32, "Light"), (400, "Regular"), (500, "Medium"), (600, "Heavy")] {
+                        choice(mut v, w.1, w.1, s.ed.doc.voice.weight / 100 == w.0 / 100, font(13.0), p, .Weight(w.0))
+                    }
+                }
+            }
+            section(mut v, "looks", "Theme", p) { mut v =>
+                v.row("sw", ui.Box { gap: 10.0 }) { mut v =>
+                    let all = presets()
+                    for i in 0..all.len() {
+                        let q = palette(all[i].name, "", s.dark)
+                        let on = s.preset == all[i].name
+                        let st = v.style(ui.Style { radius: 14.0, corners: .Squircle, bg: .Some(q.bg), border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { p.accent } else { p.line }) })
+                        v.row_ix(i, ui.Box { w: .Fixed(62.0), h: .Fixed(44.0), align: .Center, justify: .Center, gap: 5.0, style: st }) { mut v =>
+                            v.on_click(.Preset(i))
+                            v.text("a", "Aa", v.style(ui.Style { font: font(14.0), color: .Some(q.ink) }))
+                            v.rect("c", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(q.accent) }) })
+                        }
+                        v.describe_label(all[i].name)
+                    }
+                }
+            }
+            v.row("foot", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                txt(mut v, "ver", "Daisy Notes $VERSION", 12.0, p.ink3)
+                v.space()
+                pill(mut v, "up", "Check for updates", false, p, .Do(.Updates))
+            }
+        }
+    }
+}
+
+fn trash(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let w: f32 = 520.0
+    sheet(s, p, w, 96.0, mut v) { mut v =>
+        v.col("in", ui.Box { gap: 14.0, pad: ui.Insets.all(22.0) }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                txt(mut v, "t", "Recently deleted", 18.0, p.ink)
+                v.space()
+                button(mut v, "x", "xmark", "Close", false, p, .Do(.Escape))
+            }
+            txt(mut v, "s", if s.gone.is_empty() { "Nothing here. Deleted notes wait 30 days before they go for good." } else { "These go for good 30 days after you deleted them." }, 13.0, p.ink2)
+            v.scroll("rows", ui.Box { h: .Hug, max_h: 380.0, gap: 2.0 }) { mut v =>
+                for i in 0..s.gone.len() {
+                    let e = s.gone[i]
+                    v.row_ix(i, ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                        v.system_symbol("d", "doc.text", 22.0, 14.0, 1, .Color { color: p.ink3 })
+                        line_of(mut v, "t", if e.title.is_empty() { "New note" } else { e.title }, w - 210.0, 14.0, p.ink)
+                        v.space()
+                        pill(mut v, "r", "Restore", false, p, .Restore(e.id.clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn toast(s: State, t: Toast, p: Palette, mut v: ui.View<Msg>) {
+    let f = font(13.0)
+    let w = std.num.min(v.measure_text(t.text, f) + (if t.undo is .Some(_) { 100.0 } else { 36.0 }), s.w - 40.0)
+    v.col("toast", at((s.w - w) / 2.0, s.h - 78.0, .Hug, .Hug)) { mut v =>
+        let st = v.style(ui.Style { radius: 14.0, corners: .Squircle, bg: .Some(p.ink), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.2, fade_enter: true })
+        v.row("t", ui.Box { w: .Fixed(w), h: .Fixed(42.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            v.text("m", t.text, v.style(ui.Style { font: f, color: .Some(p.bg) }))
+            if t.undo is .Some(_) {
+                v.space()
+                v.button_box("u", "Undo", .Hug, .Fixed(28.0), v.style(ui.Style { font: f, color: .Some(p.bg), radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(p.bg.with_alpha(0.16)), hover_bg: .Some(p.bg.with_alpha(0.26)) }), .UndoDelete)
+            }
+        }
+    }
+    v.describe_live_polite()
+}
+
+fn wrapped(mut v: ui.View<Msg>, key: str, text: str, w: f32, f: ui.Font, ink: ui.Color) {
+    v.text_box(key, text, .Fixed(w), .Hug, v.style(ui.Style { font: f, color: .Some(ink) }))
+}
+
+fn discoveries(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let d = s.web
+    let w = s.web_w()
+    let body = w - 40.0
+    let paper = ui.Color.mix_srgb(p.bg, p.side, 0.64)
+    let rail = v.style(ui.Style { bg: .Some(paper), clip_children: true, fade_enter: !s.calm })
+    v.col("discoveries", ui.Box { w: .Fixed(w), h: .Fill, style: rail }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(58.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            let petals = if d.busy && !s.calm { 1 + std.num.min(PETALS - 1, d.pulse / 2) } else if d.saved { std.num.min(PETALS, d.pins.len() * 3) } else { d.shown * 3 }
+            daisy(mut v, "bloom", 30.0, petals, p, d.busy && !s.calm)
+            txt(mut v, "title", if d.saved { "Pinned" } else { "Discoveries" }, 16.0, p.ink)
+            v.space()
+            button(mut v, "saved", if d.saved { "pin.fill" } else { "pin" }, "Pinned to this note", d.saved, p, .Web(.Saved))
+            button(mut v, "close", "sidebar.right", "Hide discoveries", false, p, .Web(.Toggle))
+        }
+        let items = if d.saved { d.pins } else { d.cards }
+        let n = if d.saved { items.len() } else { d.shown }
+        v.scroll(if d.saved { "pins" } else { "feed${d.batch}" }, ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 8.0, bottom: 18.0 } }) { mut v =>
+            if n == 0 && d.saved {
+                wrapped(mut v, "empty", "No pins yet.", body, font(14.0), p.ink2)
+            }
+            if !d.saved && !d.message.is_empty() {
+                wrapped(mut v, "status", d.message, body, font(14.0), p.ink2)
+                pill(mut v, "retry", "Try again", false, p, .Web(.Retry))
+            }
+            for i in 0..n {
+                let x = items[i]
+                let saved = d.pinned(x.url)
+                let skin = v.style(ui.Style { fade_enter: !s.calm, enter_dy: if s.calm { 0.0 } else { 12.0 }, animate: !s.calm })
+                v.col_ix(i, ui.Box { style: skin, gap: 8.0 }) { mut v =>
+                    let same: Option<u64> = if d.saved { d.cards.find_index { c => c.url == x.url } } else { .Some(i) }
+                    if same is .Some(slot) && d.textures.lookup(slot) is .Some(raw) {
+                        let pic = v.style(ui.Style { radius: 13.0, clip_children: true, fade_enter: !s.calm })
+                        v.image_styled("photo", ui.Size.new(body, body * 260.0 / 536.0), ui.ImageId { raw }, pic)
+                        v.on_click(.Web(.Visit(i)))
+                        v.describe_label("Open ${x.host}")
+                    }
+                    v.row("by", ui.Box { h: .Fixed(26.0), align: .Center, gap: 4.0 }) { mut v =>
+                        line_of(mut v, "host", x.host, body - 76.0, 13.0, p.moss)
+                        v.space()
+                        if !d.saved { button(mut v, "more", "sparkle.magnifyingglass", "Find related sources", false, p, .Web(.Related(i))) }
+                        button(mut v, "pin", if saved { "pin.fill" } else { "pin" }, if saved { "Unpin" } else { "Pin to this note" }, saved, p, .Web(.Pin(i)))
+                    }
+                    v.col("link", ui.Box { gap: 6.0 }) { mut v =>
+                        v.on_click(.Web(.Visit(i)))
+                        wrapped(mut v, "name", x.title, body, ui.Font { line_height: 21.0, ..ui.Font.sized(15.0, FACE_SOURCE) }, p.ink)
+                        if !x.body.is_empty() { wrapped(mut v, "passage", x.body, body, ui.Font { line_height: 19.0, ..font(13.0) }, p.ink2) }
+                    }
+                    v.describe_label("Open ${x.title}")
+                    v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+                }
+            }
+        }
+
+    }
+}

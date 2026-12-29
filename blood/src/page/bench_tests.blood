@@ -1,0 +1,31 @@
+namespace daisynotes.page
+
+/// 50,000 words in 1,000 paragraphs.
+fn novel() -> daisynotes.core.Document {
+    let text = ""
+    for i in 0..1_000u64 {
+        for k in 0..50u64 { text.push("word${(i * 7 + k * 13) % 900} ") }
+        text.push("\n")
+    }
+    daisynotes.core.Document.of(move text)
+}
+
+@tag("slow")
+test "a keystroke in a 50,000 word note stays under a frame" {
+    provide { Ruler.Even } {
+        let e = Editor.new()
+        e.open(novel(), 640.0)
+        e.select(daisynotes.core.Span.caret(e.doc.len() / 2))
+        let worst: u64 = 0
+        let total: u64 = 0
+        for i in 0..200u64 {
+            let t = std.perf.now_ns()
+            e.type_text("x", i)
+            let _ = e.layout.boxes(e.doc.text, e.selection(), e.scroll, e.scroll + 900.0)
+            let took = std.perf.now_ns() - t
+            worst = std.num.max(worst, took)
+            total += took
+        }
+        std.test.assert_eq("mean under 2 ms, and worst under 8 ms, in µs: ${total / 200_000} and ${worst / 1_000}", total / 200 < 2_000_000 && worst < 8_000_000, true)
+    }
+}

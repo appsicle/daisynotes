@@ -1,0 +1,76 @@
+namespace daisynotes.store
+
+fn doc(text: str) -> daisynotes.core.Document { daisynotes.core.Document.of(text.clone()) }
+
+test "sidebar keeps insertion order through edits, deletes and restores" {
+    provide { Sql } {
+        let s = Store.open(":memory:")?
+        defer s.close()
+        s.save("A", doc("First\nbody one"), 10)?
+        s.save("B", doc("Second"), 5)?
+        s.save("A", doc("First, again\nbody"), 30)?
+        let list = s.entries()?
+        assert list.len() == 2
+        assert list[0].id == "B"
+        assert list[1].id == "A" && list[1].title == "First, again" && list[1].preview == "body"
+        assert list[1].created_ms == 10 && list[1].touched_ms == 30
+        s.remove("A", 40)?
+        s.restore("A")?
+        assert s.entries()?[1].id == "A"
+        assert daisynotes.core.Document.from_json(s.load("A")? ?? "")?.text == "First, again\nbody"
+        assert s.load("nope")? is .None
+    }
+}
+
+test "deleting hides, restoring shows, purging forgets" {
+    provide { Sql } {
+        let s = Store.open(":memory:")?
+        defer s.close()
+        s.save("A", doc("keep me"), 10)?
+        s.remove("A", 50)?
+        assert s.entries()?.is_empty() && s.deleted()?.len() == 1
+        s.purge(50)?
+        s.restore("A")?
+        assert s.entries()?.len() == 1
+        s.remove("A", 50)?
+        s.purge(51)?
+        assert s.load("A")? is .None
+    }
+}
+
+test "search needs every word and takes wildcards literally" {
+    provide { Sql } {
+        let s = Store.open(":memory:")?
+        defer s.close()
+        s.save("A", doc("Lisbon trip\npack light, 100% wool"), 1)?
+        s.save("B", doc("Groceries\nlight bulbs"), 2)?
+        assert s.search("LIGHT")?.len() == 2
+        assert s.search("light lisbon")?.len() == 1
+        assert s.search("100%")?.len() == 1
+        assert s.search("%")?.len() == 1
+        assert s.search("_")?.is_empty()
+        assert s.search("'; DROP TABLE entries; --")?.is_empty()
+        assert s.search("")?.len() == 2
+    }
+}
+
+test "pictures and settings round trip" {
+    provide { Sql } {
+        let s = Store.open(":memory:")?
+        defer s.close()
+        let id: u64 = 0xDA15_0000_0000_0001
+        s.put_blob(id, "image/png", [1, 0, 255])?
+        assert s.blob(id)? == .Some([1u8, 0, 255])
+        assert s.setting("appearance") == ""
+        s.set_setting("appearance", "dusk")?
+        assert s.setting("appearance") == "dusk"
+    }
+}
+
+test "ids sort by time" {
+    let zero: [u8; 10] = [0; 10]
+    let full: [u8; 10] = [255; 10]
+    assert new_id(1, full) < new_id(2, zero)
+    assert new_id(1469918176385, zero) == "01ARYZ6S410000000000000000"
+    assert new_id(0, full) == "0000000000ZZZZZZZZZZZZZZZZ"
+}

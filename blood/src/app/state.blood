@@ -1,0 +1,675 @@
+/// Everything the window shows, and what each message does to it.
+namespace daisynotes.app
+
+@derive(Copy, Eq, Show) pub enum Command {
+    New, Sidebar, Open, Find, FindNext, FindPrev, Settings, Theme, Focus, Export, CopyMarkdown
+    Bold, Italic, Underline, Strike, Bigger, Smaller, Bullets, Numbers, Todo, Heading, Subheading
+    Undo, Redo, Cut, Copy, Paste, PastePlain, SelectAll, Escape, Updates, Trash
+}
+
+const COMMANDS: [Command; 32] = [Command.New, .Sidebar, .Open, .Find, .FindNext, .FindPrev, .Settings, .Theme, .Focus, .Export, .CopyMarkdown, .Bold, .Italic, .Underline, .Strike, .Bigger, .Smaller, .Bullets, .Numbers, .Todo, .Heading, .Subheading, .Undo, .Redo, .Cut, .Copy, .Paste, .PastePlain, .SelectAll, .Escape, .Updates, .Trash]
+
+/// A number for the menus, from 1.
+pub fn Command.code(c: Command) -> u32 {
+    for i in 0..COMMANDS.len() { if COMMANDS[i] == c { return i.to_u32() + 1 } }
+    0
+}
+pub fn Command.from_code(n: u32) -> Option<Command> { if n > 0 && n.to_u64() <= COMMANDS.len() { .Some(COMMANDS[n.to_u64() - 1]) } else { .None } }
+pub fn Command.named(s: str) -> Option<Command> {
+    for c in COMMANDS { if "$c" == "Command.$s" { return .Some(c) } }
+    .None
+}
+
+pub const VERSION: str = "0.2.0"
+
+@derive(Copy, Eq, Show) pub enum Panel { None, Open, Settings, Trash }
+
+@derive(Eq) pub enum Msg {
+    Web(WebAction)
+    Do(Command)
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text(str)
+    Composing(str)
+    Down { x: f32, y: f32, clicks: u32, shift: bool }
+    Drag { x: f32, y: f32 }
+    Up
+    Wheel(f32)
+    ListWheel(f32)
+    Focused(bool)
+    OpenNote(str)
+    Delete(str)
+    Restore(str)
+    UndoDelete
+    HideToast
+    Query(str)
+    Pick(i32)
+    PickEnter
+    FindText(str)
+    Ink(daisynotes.core.Ink)
+    Family(daisynotes.core.Family)
+    Weight(u32)
+    Preset(u64)
+    Save
+    Blink
+    Resized { w: f32, h: f32, focused: bool }
+    Inbox
+    Quit
+}
+
+pub struct Toast { pub text: str, pub undo: Option<str> = .None, pub until: u64 = 0 }
+
+pub struct State {
+    pub scripted: bool = false
+    pub web: Discover = Discover {}
+    pub db: daisynotes.store.Store
+    pub ed: daisynotes.page.Editor = daisynotes.page.Editor.new()
+    pub id: str = ""
+    priv opened: u64 = 0
+    pub created_ms: i64 = 0
+    /// Why the open note can't be edited. Its stored bytes are never touched.
+    pub locked: str = ""
+    pub list_y: f32 = 0.0
+    priv positions: Map<str, (u64, u64, f32)> = Map.new()
+    pub entries: Vec<daisynotes.store.Entry> = []
+    pub found: Vec<daisynotes.store.Entry> = []
+    pub gone: Vec<daisynotes.store.Entry> = []
+    pub w: f32 = 1120.0
+    pub h: f32 = 760.0
+    pub focused: bool = true
+    pub sidebar: bool = true
+    pub panel: Panel = .None
+    pub query: str = ""
+    pub pick: u64 = 0
+    pub find: Option<str> = .None
+    pub hits: Vec<daisynotes.core.Span> = []
+    pub hit: u64 = 0
+    pub focus_mode: bool = false
+    pub dark: bool = false
+    pub preset: str = "Paper & Dusk"
+    pub custom_light: str = ""
+    pub custom_dark: str = ""
+    pub caret_on: bool = true
+    pub page_focused: bool = true
+    pub typing_until: u64 = 0
+
+    pub dirty: bool = false
+    pub save_at: u64 = 0
+    pub toast: Option<Toast> = .None
+    pub update: str = ""
+
+    pub images: Map<u64, u32> = Map.new()
+    pub fonts_for: daisynotes.core.Voice = daisynotes.core.Voice { weight: 0 }
+    pub want_page_focus: bool = true
+    pub want_field: bool = false
+    pub boxes: Boxes = Boxes {}
+    pub date: str = ""
+    pub wall: i64 = 0
+    pub quit: bool = false
+    /// The Mac is set to reduce motion.
+    pub calm: bool = false
+}
+
+/// Where things are on the page, worked out after each message so drawing only draws.
+pub struct Boxes {
+    pub caret: daisynotes.page.Box = daisynotes.page.Box { x: 0.0, y: 0.0, w: 2.0, h: 20.0 }
+    pub selected: Vec<daisynotes.page.Box> = []
+    pub hits: Vec<(u64, daisynotes.page.Box)> = []
+}
+
+pub const ROW_H: f32 = 50.0
+
+/// Space above the list (toolbar and search), below it (controls), and its padding.
+fn State.list_limit(s: State) -> f32 {
+    std.num.max(0.0, s.entries.len().to_f32() * ROW_H - s.h + BAR_H + 36.0 + 56.0 + 16.0)
+}
+
+pub const SIDE_W: f32 = 264.0
+pub const BAR_H: f32 = 52.0
+pub const COLUMN: f32 = 640.0
+
+pub fn State.new(db: daisynotes.store.Store, calm: bool) -> State { State { db, calm } }
+
+pub fn State.palette(s: State) -> Palette { palette(s.preset, if s.dark { s.custom_dark } else { s.custom_light }, s.dark) }
+pub fn State.side_w(s: State) -> f32 { if s.sidebar && !s.focus_mode && s.w - s.web_w() >= 684.0 { SIDE_W } else { 0.0 } }
+pub fn State.page_w(s: State) -> f32 { std.num.max(s.w - s.side_w() - s.web_w(), 200.0) }
+pub fn State.column_w(s: State) -> f32 {
+    std.num.min(COLUMN, s.page_w() - 96.0)
+}
+pub fn State.column_x(s: State) -> f32 {
+    (s.page_w() - s.column_w()) / 2.0
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// `Tuesday, June 10`, for the top of the page.
+pub fn long_date(ms: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.local(std.time.Timestamp { ns: ms * 1_000_000 }) catch { std.sys.IoError { .. } => return "" }
+    let out = ""
+    std.time.push_civil(mut out, t, "%A, %B ")
+    let day: u8 = t.date.day
+    out.push("$day")
+    out
+}
+
+/// Save a setting. Losing one is not worth interrupting the writing for.
+fn State.keep(s: State, key: str, value: str) needs { daisynotes.store.Sql } {
+    s.db.set_setting(key, value) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => () }
+}
+
+pub fn State.say(mut s: State, text: str) needs { std.sys.Clock } { s.toast = .Some(Toast { text: text.clone(), until: now_ms() + 6_000 }) }
+
+pub fn State.start(mut s: State) needs { daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    s.dark = match s.db.setting("appearance") { "dusk" => true, "paper" => false, _ => false }
+    let preset = s.db.setting("theme.preset")
+    if !preset.is_empty() { s.preset = preset }
+    s.custom_light = s.db.setting("theme.custom.light")
+    s.custom_dark = s.db.setting("theme.custom.dark")
+    s.sidebar = s.db.setting("sidebar") != "closed"
+    s.db.purge(wall_ms() - 30 * 86_400_000) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => () }
+    s.web.visible = s.db.setting("discover.panel") != "closed"
+    s.web.keyed = daisynotes.native.Mac.exa_exists() == 1
+    s.refresh()
+    if s.entries.is_empty() {
+        if s.db.setting("welcome_shown").is_empty() {
+            s.keep("welcome_shown", "true")
+            s.welcome()
+        } else { s.create() }
+        return
+    }
+    let last = s.db.meta("state.last_open_entry") ?? ""
+    let at = s.entries.find_index { e => e.id == last } ?? 0
+    s.show(s.entries[at].id.clone())
+}
+
+pub fn State.refresh(mut s: State) needs { daisynotes.store.Sql } {
+    s.entries = s.db.entries() catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => return }
+    s.list_y = std.num.min(s.list_y, s.list_limit())
+}
+
+/// Write the open note to disk. False when it couldn't: the words stay in memory and the app keeps trying.
+pub fn State.flush(mut s: State) -> bool needs { daisynotes.store.Sql, std.sys.Clock } {
+    if !s.dirty || !s.locked.is_empty() { return true }
+    let saved = wall_ms()
+    let ok = try { s.db.save(s.id, s.ed.doc, saved)?; true } catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => false }
+    if !ok {
+        s.save_at = now_ms() + 2_000
+        s.toast = .Some(Toast { text: "Couldn’t save just now. Your words are still here, and Daisy keeps trying.", until: now_ms() + 4_000 })
+        return false
+    }
+    s.dirty = false
+    // A save changes one row. Avoid loading every other note's body to count its characters.
+    let index = s.entries.find_index { e => e.id == s.id }
+    if index is .Some(i) {
+        s.entries[i] = daisynotes.store.Entry {
+            id: s.id.clone(), title: s.ed.doc.title(), preview: s.ed.doc.preview()
+            created_ms: s.created_ms, touched_ms: saved, size: s.ed.layout.chars.to_i64()
+        }
+    } else { s.refresh() }
+    true
+}
+
+/// Show a note, unless the one being left can't be saved.
+pub fn State.show(mut s: State, id: str) needs { daisynotes.store.Sql, daisynotes.page.Ruler, std.sys.Clock } {
+    if !s.flush() { return }
+    if !s.id.is_empty() && s.locked.is_empty() {
+        s.positions.insert(s.id.clone(), (s.ed.head, s.ed.anchor, s.ed.scroll))
+    }
+    s.locked = ""
+    let doc = daisynotes.core.Document.new()
+    try {
+        if s.db.load(id)? is .Some(json) { doc = daisynotes.core.Document.from_json(json)? }
+    } catch {
+        daisynotes.core.LoadError.Damaged => s.locked = "This note is damaged, so Daisy won’t touch it. The original is safe in the database."
+        daisynotes.core.LoadError.Newer { .. } => s.locked = "A newer Daisy Notes wrote this note. Update to edit it."
+        daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => s.locked = "Daisy couldn’t read this note. Nothing was changed."
+    }
+    s.opened += 1
+    s.id = id.clone()
+    s.created_ms = wall_ms()
+    for e in s.entries { if e.id == id { s.created_ms = e.created_ms } }
+    s.date = long_date(s.created_ms)
+    s.dirty = false
+    s.ed.open(move doc, s.column_w())
+    if s.positions.lookup(id) is .Some(pos) {
+        s.ed.head = daisynotes.core.snap(s.ed.doc.text, pos.0)
+        s.ed.anchor = daisynotes.core.snap(s.ed.doc.text, pos.1)
+        s.ed.scroll = std.num.min(pos.2, s.ed.max_scroll())
+    }
+    s.caret_on = true
+    s.web_opened()
+    if !s.web.pins.is_empty() { s.web.saved = true }
+    s.find = .None
+    s.hits.clear()
+    s.want_page_focus = true
+    s.db.set_meta("state.last_open_entry", id) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => () }
+}
+
+fn State.fresh_id(s: State) -> str needs { std.sys.Clock, std.sys.Random } {
+    let r: [u8; 10] = [0; 10]
+    let got = std.sys.Random.bytes(10) catch { std.os.Errno { .. } => [] }
+    for i in 0..got.len() { r[i] = got[i] }
+    daisynotes.store.new_id(wall_ms().to_u64(), r)
+}
+
+pub fn State.create(mut s: State) needs { daisynotes.store.Sql, daisynotes.page.Ruler, std.sys.Clock, std.sys.Random } {
+    if !s.flush() { return }
+    // One blank page is enough.
+    for e in s.entries { if e.size == 0 && e.title.is_empty() { s.show(e.id.clone()); return } }
+    let id = s.fresh_id()
+    s.db.save(id, daisynotes.core.Document.new(), wall_ms()) catch {
+        daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => { s.say("Couldn’t make a new note. Is the disk full?"); return }
+    }
+    s.refresh()
+    s.list_y = 0.0
+    s.show(id)
+}
+
+priv fn State.delete(mut s: State, id: str) needs { daisynotes.store.Sql, daisynotes.page.Ruler, std.sys.Clock, std.sys.Random } {
+    if !s.flush() { return }
+    s.db.remove(id, wall_ms()) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => { s.say("Couldn’t delete that note."); return } }
+    s.refresh()
+    if id == s.id { if s.entries.is_empty() { s.create() } else { s.show(s.entries[0].id.clone()) } }
+    s.toast = .Some(Toast { text: "Note deleted", undo: .Some(id.clone()), until: now_ms() + 7_000 })
+}
+
+priv fn State.restore(mut s: State, id: str) needs { daisynotes.store.Sql, daisynotes.page.Ruler, std.sys.Clock } {
+    s.db.restore(id) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => { s.say("Couldn’t restore that note."); return } }
+    s.refresh()
+    s.gone = s.db.deleted() catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => [] }
+    s.toast = .None
+    s.show(id)
+}
+
+/// After any change to the note's words or looks.
+priv fn State.edited(mut s: State, before: u64) needs { std.sys.Clock } {
+    if s.ed.doc.version == before { return }
+    let now = now_ms()
+    s.dirty = true
+    s.save_at = now + 400
+    s.typing_until = now + 1_500
+    if s.web.visible && !s.focus_mode {
+        s.web.saved = false
+        s.web.pending = ""
+        s.web.due = now + 1_350
+        if s.web.busy { s.web.request += 8; s.web.busy = false; s.web.topic = "" }
+    }
+    s.caret_on = true
+    if s.find is .Some(q) { s.search_note(q.clone()) }
+}
+
+priv fn State.search_note(mut s: State, q: str) {
+    s.hits.clear()
+    if !q.is_empty() {
+        let text = std.text.ascii_lower_str(s.ed.doc.text)
+        let want = std.text.ascii_lower_str(q)
+        let from: u64 = 0
+        while from + want.len() <= text.len() {
+            let at = text.find_from(want, from) catch { NotFound {} => break }
+            s.hits.push(daisynotes.core.Span { start: at, end: at + want.len() })
+            from = at + want.len()
+        }
+    }
+    s.hit = if s.hits.is_empty() { 0 } else { std.num.min(s.hit, s.hits.len() - 1) }
+    s.find = .Some(q.clone())
+}
+
+priv fn State.go_hit(mut s: State, by: i64) needs { daisynotes.page.Ruler } {
+    let n = s.hits.len()
+    if n == 0 { return }
+    s.hit = ((s.hit + n).to_i64() + by).to_u64() % n
+    s.ed.select(s.hits[s.hit])
+}
+
+priv fn State.inbox(mut s: State) needs { daisynotes.store.Sql, daisynotes.native.Mac, std.sys.Clock } {
+    while true {
+        let head = daisynotes.native.Mac.inbox_peek()
+        if head == 0 { return }
+        let status = head >> 32
+        let probe: Vec<u8> = []
+        let n = daisynotes.native.Mac.inbox_take(mut probe)
+        let bytes = Vec.filled<u8>(n, 0)
+        if n > 0 { let _ = daisynotes.native.Mac.inbox_take(mut bytes) }
+        let kind = (head & 0xffff_ffff).to_u32()
+        if kind >= WEB_BASE {
+            s.web.receive(kind, status, move bytes, now_ms(), s.calm)
+        }
+    }
+}
+
+// Messages.
+
+pub fn State.handle(mut s: State, move m: Msg) needs { daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let was = s.ed.doc.version
+    let opened = s.opened
+    let now = now_ms()
+    let edit = s.locked.is_empty()
+    match move m {
+        .Web(action) => { s.web_action(action, now); if action is .Pulse { return } }
+        .Do(c) => s.run(c)
+        .Key { key, mods } => s.key(key, mods, now)
+        .Text(t) => if edit { s.ed.type_text(t, now) }
+        .Composing(t) => if edit { s.ed.composing = move t }
+        .Down { x, y, clicks, shift } => {
+            s.caret_on = true
+            s.page_focused = true
+            let _ = s.ed.press(x - s.column_x(), y + s.ed.scroll - daisynotes.page.TOP, clicks, shift)
+        }
+        .Drag { x, y } => {
+            let head = s.ed.head
+            let anchor = s.ed.anchor
+            let scroll = s.ed.scroll
+            s.ed.drag(x - s.column_x(), y + s.ed.scroll - daisynotes.page.TOP)
+            if s.ed.dragging { if y < 40.0 { s.ed.scroll_by(-14.0) } else if y > s.h - 40.0 { s.ed.scroll_by(14.0) } }
+            if s.ed.head == head && s.ed.anchor == anchor && s.ed.scroll == scroll && s.ed.picture_w is .None { return }
+        }
+        .Up => {
+            let _ = s.ed.release()
+            if s.ed.has_selection() && s.web.visible { s.web.pending = ""; s.web.due = now + 850 }
+        }
+        .Wheel(dy) => s.ed.scroll_by(dy)
+        .ListWheel(dy) => {
+            s.list_y = std.num.clamp(s.list_y + dy, 0.0, s.list_limit())
+            return
+        }
+        .Focused(on) => {
+            s.page_focused = on
+            if !on { s.ed.composing = "" }
+        }
+        .OpenNote(id) => {
+            s.panel = .None
+            if id != s.id { s.show(id) }
+            s.want_page_focus = true
+        }
+        .Delete(id) => s.delete(id)
+        .Restore(id) => {
+            s.panel = .None
+            s.restore(id)
+        }
+        .UndoDelete => if s.toast is .Some(t) && t.undo is .Some(id) { s.restore(id.clone()) }
+        .HideToast => s.toast = .None
+        .Query(q) => {
+            s.query = move q
+            s.pick = 0
+            s.search()
+        }
+        .Pick(by) => {
+            let n = s.found.len().to_i64()
+            if n > 0 { s.pick = ((s.pick.to_i64() + by.to_i64() + n) % n).to_u64() }
+        }
+        .PickEnter => {
+            if s.pick < s.found.len() {
+                let id = s.found[s.pick].id.clone()
+                let q = s.query.clone()
+                s.panel = .None
+                s.show(id)
+                let words = std.text.split_whitespace(q)
+                // Land on the words that were searched for.
+                if !words.is_empty() {
+                    s.search_note(words[0])
+                    s.find = .None
+                    if !s.hits.is_empty() { s.ed.select(s.hits[0]) }
+                }
+            } else if !s.query.trim().is_empty() {
+                let q = s.query.trim()
+                s.panel = .None
+                s.create()
+                if s.ed.doc.is_empty() { s.ed.type_text(q, now) }
+            }
+        }
+        .FindText(q) => {
+            s.hit = 0
+            s.search_note(q)
+            if !s.hits.is_empty() { s.ed.select(s.hits[0]) }
+        }
+        .Ink(i) => if edit { s.ed.toggle(.Ink(i)) }
+        .Family(f) => if edit { s.ed.set_voice(daisynotes.core.Voice { family: f, ..s.ed.doc.voice }) }
+        .Weight(w) => if edit { s.ed.set_voice(daisynotes.core.Voice { weight: w, ..s.ed.doc.voice }) }
+        .Preset(i) => {
+            let all = presets()
+            if i < all.len() {
+                s.preset = all[i].name.clone()
+                s.keep("theme.preset", s.preset)
+            }
+        }
+        .Save => { let _ = s.flush() }
+        .Blink => s.caret_on = now < s.typing_until || !s.caret_on
+        .Resized { w, h, focused } => {
+            if s.focused && !focused { let _ = s.flush() }
+            s.focused = focused
+            s.w = w
+            s.h = h
+            s.ed.view_h = h
+            s.list_y = std.num.min(s.list_y, s.list_limit())
+        }
+        .Inbox => s.inbox()
+        .Quit => s.quit = s.flush() || s.quit_anyway(now)
+    }
+    // Loading another document resets its version. Only edits after loading count.
+    s.edited(if opened == s.opened { was } else { 0 })
+    if s.ed.layout.width != s.column_w() { s.ed.relayout(s.column_w()) }
+    s.arrange()
+}
+
+pub fn State.arrange(mut s: State) needs { daisynotes.page.Ruler, std.sys.Clock } {
+    let top = s.ed.scroll - daisynotes.page.TOP
+    let low = top + s.h
+    let l = s.ed.layout
+    let t = s.ed.doc.text
+    s.wall = wall_ms()
+    let b = Boxes { caret: l.caret(t, s.ed.head), selected: l.boxes(t, s.ed.selection(), top, low) }
+    if s.find is .Some(_) { for i in 0..s.hits.len() { for x in l.boxes(t, s.hits[i], top, low) { b.hits.push((i, x)) } } }
+    s.boxes = move b
+}
+
+/// Refuse the first quit when the note can't be saved, so the words aren't lost by reflex.
+priv fn State.quit_anyway(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
+    let again = s.toast is .Some(t) && t.text.starts_with("This note isn’t saved")
+    if !again { s.toast = .Some(Toast { text: "This note isn’t saved yet. Copy it somewhere safe, or quit again to lose the last changes.", until: now + 30_000 }) }
+    again
+}
+
+priv fn State.search(mut s: State) needs { daisynotes.store.Sql } {
+    s.found = s.db.search(s.query) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => [] }
+}
+
+priv fn State.key(mut s: State, k: ui.KeyIn, m: ui.Mods, now: u64) needs { daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    s.caret_on = true
+    let edit = s.locked.is_empty()
+    match k {
+        .Left => s.ed.move_by(if m.cmd { .LineStart } else if m.opt { .WordLeft } else { .Left }, m.shift)
+        .Right => s.ed.move_by(if m.cmd { .LineEnd } else if m.opt { .WordRight } else { .Right }, m.shift)
+        .Up => s.ed.move_by(if m.cmd { .Start } else { .Up }, m.shift)
+        .Down => s.ed.move_by(if m.cmd { .End } else { .Down }, m.shift)
+        .Home => s.ed.move_by(.LineStart, m.shift)
+        .End => s.ed.move_by(.LineEnd, m.shift)
+        .PageUp => s.ed.move_by(.PageUp, m.shift)
+        .PageDown => s.ed.move_by(.PageDown, m.shift)
+        .Backspace => if edit { s.ed.erase(if m.cmd { .LineStart } else if m.opt { .WordBack } else { .Back }, now) }
+        .Delete => if edit { s.ed.erase(if m.opt { .WordForward } else { .Forward }, now) }
+        .Enter => if edit { s.ed.newline(now) }
+        .Space => if edit { s.ed.type_text(" ", now) }
+        .Tab => if edit {
+            let line = daisynotes.core.paragraph_at(s.ed.doc.text, s.ed.selection().start).start
+            if s.ed.doc.block_at(line) is .Some(b) && b.is_list() { s.ed.indent(!m.shift) } else if !m.shift { s.ed.type_text("\t", now) }
+        }
+        .Escape => s.run(.Escape)
+        // The Emacs keys every Mac text field has.
+        .Char { ch } => if m.ctrl {
+            match ch {
+                'a' => s.ed.move_by(.LineStart, m.shift)
+                'e' => s.ed.move_by(.LineEnd, m.shift)
+                'f' => s.ed.move_by(.Right, m.shift)
+                'b' => s.ed.move_by(.Left, m.shift)
+                'n' => s.ed.move_by(.Down, m.shift)
+                'p' => s.ed.move_by(.Up, m.shift)
+                'd' => if edit { s.ed.erase(.Forward, now) }
+                'h' => if edit { s.ed.erase(.Back, now) }
+                'k' => if edit { s.ed.erase(.LineEnd, now) }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn State.run(mut s: State, c: Command) needs { daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let edit = s.locked.is_empty()
+    match c {
+        .New => {
+            s.panel = .None
+            s.create()
+        }
+        .Sidebar => {
+            if s.focus_mode { s.focus_mode = false } else if s.web_w() > 0.0 && s.w - s.web_w() < 684.0 {
+                s.web_action(.Toggle, now_ms())
+                s.sidebar = true
+            } else { s.sidebar = !s.sidebar }
+            s.keep("sidebar", if s.sidebar { "open" } else { "closed" })
+        }
+        .Open => {
+            s.panel = if s.panel is .Open { .None } else { .Open }
+            s.query = ""
+            s.pick = 0
+            let _ = s.flush()
+            s.search()
+            s.want_field = s.panel is .Open
+            s.want_page_focus = !s.want_field
+        }
+        .Find => {
+            let sel = if s.ed.has_selection() { s.ed.doc.slice(s.ed.selection()) } else { "" }
+            let q = if !sel.is_empty() && !sel.contains("\n") { move sel } else if s.find is .Some(f) { f.clone() } else { "" }
+            s.search_note(q)
+            s.want_field = true
+        }
+        .FindNext => s.go_hit(1)
+        .FindPrev => s.go_hit(-1)
+        .Settings => {
+            s.panel = if s.panel is .Settings { .None } else { .Settings }
+            s.want_page_focus = s.panel is .None
+        }
+        .Trash => {
+            s.gone = s.db.deleted() catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => [] }
+            s.panel = .Trash
+        }
+        .Theme => {
+            s.dark = !s.dark
+            s.keep("appearance", if s.dark { "dusk" } else { "paper" })
+        }
+        .Focus => s.focus_mode = !s.focus_mode
+        .Export => {
+            let title = s.ed.doc.title()
+            let name = if title.is_empty() { "Untitled" } else { title.replace("/", "-").replace(":", "-") }
+            match daisynotes.native.Mac.save_as("${name[0..name.floor_char_boundary(80)]}.md", s.ed.doc.to_markdown()) {
+                1 => s.say("Exported.")
+                2 => s.say("Couldn’t write that file.")
+                _ => {}
+            }
+        }
+        .CopyMarkdown => {
+            let md = s.ed.doc.to_markdown()
+            daisynotes.native.Mac.clip_write(md, "", [])
+            s.say("Copied as Markdown.")
+        }
+        .Bold => if edit { s.ed.toggle(.Bold) }
+        .Italic => if edit { s.ed.toggle(.Italic) }
+        .Underline => if edit { s.ed.toggle(.Underline) }
+        .Strike => if edit { s.ed.toggle(.Strike) }
+        .Bigger => s.resize_text(1)
+        .Smaller => s.resize_text(-1)
+        .Bullets => if edit { s.ed.set_kind(.Bullet, 0) }
+        .Numbers => if edit { s.ed.set_kind(.Number, 0) }
+        .Todo => if edit { s.ed.set_kind(.Todo, 0) }
+        .Heading => if edit { s.ed.set_kind(.Heading, 0) }
+        .Subheading => if edit { s.ed.set_kind(.Heading, 1) }
+        .Undo => if edit { s.ed.undo() }
+        .Redo => if edit { s.ed.redo() }
+        .SelectAll => s.ed.select(daisynotes.core.Span { start: 0, end: s.ed.doc.len() })
+        .Copy => s.to_clipboard()
+        .Cut => if edit && s.ed.has_selection() {
+            s.to_clipboard()
+            s.ed.erase(.Forward, now_ms())
+        }
+        .Paste => if edit { s.paste(false) }
+        .PastePlain => if edit { s.paste(true) }
+        .Escape => {
+            if !(s.panel is .None) { s.panel = .None } else if s.find is .Some(_) {
+                s.find = .None
+                s.hits.clear()
+            } else if s.focus_mode && !s.ed.has_selection() { s.focus_mode = false } else { s.ed.go(s.ed.head, false) }
+            s.want_page_focus = true
+        }
+        .Updates => if daisynotes.native.Mac.updates_check() == 0 { daisynotes.native.Mac.open_url("https://github.com/appsicle/daisynotes/releases/latest") }
+    }
+}
+
+const SIZES: [f32; 8] = [13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0, 28.0]
+
+priv fn State.resize_text(mut s: State, by: i64) needs { daisynotes.page.Ruler } {
+    if !s.locked.is_empty() { return }
+    let at: i64 = 0
+    for i in 0..8u64 { if SIZES[i] <= s.ed.doc.voice.size { at = i.to_i64() } }
+    s.ed.set_voice(daisynotes.core.Voice { size: SIZES[std.num.clamp(at + by, 0, 7).to_u64()], ..s.ed.doc.voice })
+}
+
+priv fn State.to_clipboard(s: State) needs { daisynotes.native.Mac } {
+    if !s.ed.has_selection() { return }
+    let f = s.ed.doc.fragment(s.ed.selection())
+    let runs: Vec<u32> = []
+    for r in f.runs {
+        runs.push(utf16(f.text[0..r.start]))
+        runs.push(utf16(f.text[r.start..r.end]))
+        runs.push((if r.style.bold { 1 } else { 0 }) + (if r.style.italic { 2 } else { 0 }) + (if r.style.underline { 4 } else { 0 }) + (if r.style.strike { 8 } else { 0 }))
+    }
+    daisynotes.native.Mac.clip_write(f.text, f.to_json(), runs)
+}
+
+priv fn utf16(s: str) -> u32 {
+    let n: u32 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+priv fn State.paste(mut s: State, plain: bool) needs { daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock } {
+    if !plain {
+        for kind in [0u32, 2] {
+            let json = daisynotes.native.clip(kind).into_str_lossy()
+            if !json.is_empty() && daisynotes.core.Fragment.from_json(json) is .Some(f) && !f.text.is_empty() {
+                s.ed.paste(f)
+                return
+            }
+            if kind == 0 {
+                let bytes = daisynotes.native.clip(1)
+                if !bytes.is_empty() {
+                    s.paste_picture(bytes)
+                    return
+                }
+            }
+        }
+    }
+    let text = daisynotes.native.clip(3).into_str_lossy().replace("\r\n", "\n").replace("\r", "\n")
+    if !text.is_empty() { s.ed.paste(daisynotes.core.Fragment { text: move text }) }
+}
+
+@overflow(wrap)
+priv fn picture_id(bytes: Vec<u8>) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3 }
+    if h == 0 { 1 } else { h }
+}
+
+priv fn State.paste_picture(mut s: State, bytes: Vec<u8>) needs { daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock } {
+    if bytes.len() > 40_000_000 {
+        s.say("That picture is over 40 MB. Try a smaller one.")
+        return
+    }
+    let probe: Vec<u8> = []
+    let size = daisynotes.native.Mac.picture(bytes, 16_384, mut probe)
+    if size == 0 {
+        s.say("Daisy can’t read that picture.")
+        return
+    }
+    let id = picture_id(bytes)
+    s.db.put_blob(id, "image/png", bytes) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => { s.say("Couldn’t save that picture."); return } }
+    s.ed.insert_picture(id, (size >> 32).to_u32(), (size & 0xffff_ffff).to_u32())
+}

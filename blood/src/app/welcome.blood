@@ -1,0 +1,54 @@
+/// The first note anyone sees: the app shown by being used.
+namespace daisynotes.app
+
+const WELCOME: str = """
+Welcome to Daisy Notes
+Discoveries appear as you write. Try selecting the height of Mount Everest.
+Try a few things
+Tick this box
+Type a dash and a space to start a list
+Type two square brackets and a space for a checkbox like these
+Type a hash and a space for a heading
+Press Command-K and find anything you have ever written
+Press Command-Shift-F to make everything but the words go away
+Good to know
+Web search sends topic words to Exa and loads previews from source sites. Close the sidebar to pause.
+The daisy blooms as sources arrive. Pin a source to keep it with the note.
+This page is yours. Keep it, or clear it and start writing.
+"""
+
+fn place(text: str, line: str) -> u64 { text.find(line) ?? 0 }
+
+fn welcome_document() -> daisynotes.core.Document {
+    let text = WELCOME.trim()
+    let d = daisynotes.core.Document.of(text.clone())
+    d.set_block(place(text, "Welcome"), .Some(daisynotes.core.Block { kind: .Heading }))
+    d.set_block(place(text, "Try a few"), .Some(daisynotes.core.Block { kind: .Heading, indent: 1 }))
+    d.set_block(place(text, "Good to know"), .Some(daisynotes.core.Block { kind: .Heading, indent: 1 }))
+    for line in ["Tick this", "Type a dash", "Type two square", "Type a hash", "Press Command-K", "Press Command-Shift-F"] {
+        d.set_block(place(text, line), .Some(daisynotes.core.Block { kind: .Todo }))
+    }
+    for line in ["Web search sends", "The daisy blooms"] {
+        d.set_block(place(text, line), .Some(daisynotes.core.Block { kind: .Bullet }))
+    }
+    let start_web = place(text, "Discoveries")
+    d.toggle(daisynotes.core.Span { start: start_web, end: start_web + 11 }, .Ink(.Lavender))
+    let start = place(text, "start writing")
+    d.toggle(daisynotes.core.Span { start, end: start + 13 }, .Bold)
+    daisynotes.core.Document.from_json(d.to_json()) catch { daisynotes.core.LoadError.Damaged | daisynotes.core.LoadError.Newer { .. } => d }
+}
+
+pub fn State.welcome(mut s: State) needs { daisynotes.store.Sql, daisynotes.page.Ruler, std.sys.Clock, std.sys.Random } {
+    let id = s.fresh_id()
+    s.db.save(id, welcome_document(), wall_ms()) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => () }
+    s.refresh()
+    s.show(id)
+}
+
+test "the welcome note is formatted and introduces Discoveries" {
+    let d = welcome_document()
+    assert d.title() == "Welcome to Daisy Notes"
+    assert d.marks.filter { m => m.block.kind is .Todo }.len() == 6
+    assert !d.can_undo()
+    assert d.text.contains("Discoveries appear as you write")
+}

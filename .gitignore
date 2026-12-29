@@ -5,3 +5,7 @@
 
 # Sparkle release tooling (local only; framework is committed)
 third_party/Sparkle/bin/
+
+# Built by scripts/build-llama.sh
+blood/vendor/
+blood/.blood/

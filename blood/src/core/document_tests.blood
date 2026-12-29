@@ -1,0 +1,323 @@
+namespace daisynotes.core
+
+fn typed(text: str) -> Document { Document.of(text.clone()) }
+fn bold() -> Style { Style { bold: true } }
+fn bullet() -> Block { Block { kind: .Bullet } }
+fn picture() -> Block { Block { kind: .Image, id: 7, w: 10, h: 10 } }
+fn sp(a: u64, b: u64) -> Span { Span { start: a, end: b } }
+
+test "title is the first line with words" {
+    assert typed("").title() == ""
+    assert typed("   \n\n  Dear June  \nbody").title() == "Dear June"
+    assert typed(" \n \n ").title() == ""
+}
+
+test "preview collapses whitespace after the title" {
+    assert typed("Title only").preview() == ""
+    assert typed("Title\n  first   line\n\n\tsecond line  ").preview() == "first line second line"
+    assert typed("\n\nTitle\nbody words").preview() == "body words"
+    let long = "Title\n"
+    for _ in 0..60u64 { long.push("word ") }
+    assert std.text.char_count(typed(long).preview()) <= 120
+}
+
+test "insert, delete and replace clamp their offsets" {
+    let d = Document.new()
+    let _ = d.insert(0, "hello world")
+    d.delete(sp(5, 11))
+    assert d.text == "hello"
+    let _ = d.replace(sp(0, 5), "goodbye")
+    assert d.slice(sp(4, 999)) == "bye"
+    d.delete(sp(900, 999))
+    assert d.text == "goodbye"
+}
+
+test "typing continues the style before it" {
+    let d = typed("plain bold")
+    d.toggle(sp(6, 10), .Bold)
+    assert d.style_for_insertion(6).is_plain()
+    assert d.style_for_insertion(10) == bold()
+    let _ = d.insert(10, "er")
+    assert d.runs == [Run { start: 6, end: 12, style: bold() }]
+}
+
+test "toggles apply to mixed ranges and come off uniform ones" {
+    let d = typed("abcdef")
+    d.toggle(sp(0, 3), .Bold)
+    d.toggle(sp(0, 6), .Bold)
+    assert d.runs == [Run { start: 0, end: 6, style: bold() }]
+    d.toggle(sp(0, 6), .Bold)
+    assert d.runs.is_empty()
+    d.toggle(sp(0, 4), .Ink(.Rose))
+    d.toggle(sp(2, 6), .Ink(.Moss))
+    assert d.style_at(1).ink == Ink.Rose
+    assert d.style_at(2).ink == Ink.Moss
+    d.toggle(sp(0, 6), .Ink(.Default))
+    assert d.runs.is_empty()
+}
+
+test "a typing run undoes in one step" {
+    let d = Document.new()
+    let _ = d.insert(0, "h")
+    let _ = d.insert(1, "e")
+    let _ = d.insert(2, "y")
+    assert d.undo() == Restored.Select(Span.caret(0))
+    assert d.text == ""
+    assert !d.can_undo()
+    assert d.redo() == Restored.Select(Span.caret(3))
+    assert d.text == "hey"
+}
+
+test "a pause or a jump starts a new undo step" {
+    let d = Document.new()
+    let _ = d.insert(0, "one")
+    d.break_undo()
+    let _ = d.insert(3, " two")
+    let _ = d.insert(0, "x")
+    let _ = d.undo()
+    assert d.text == "one two"
+    let _ = d.undo()
+    assert d.text == "one"
+}
+
+test "backspacing by grapheme undoes in one step" {
+    let d = typed("hey👩‍👩‍👧!")
+    let full = d.len()
+    let at = full
+    while at > 0 {
+        let p = prev_grapheme(d.text, at)
+        d.delete(sp(p, at))
+        at = p
+    }
+    assert d.text == ""
+    assert d.undo() == Restored.Select(sp(0, full))
+    assert d.text == "hey👩‍👩‍👧!"
+}
+
+test "voice changes undo without moving the caret" {
+    let d = typed("words")
+    let loud = Voice { family: .Mono, size: 24.0, weight: 700 }
+    d.set_voice(loud)
+    assert d.undo() == Restored.Keep
+    assert d.voice == Voice {}
+    let _ = d.redo()
+    assert d.voice == loud
+}
+
+// Each of these lost formatting in 0.1.10.
+
+test "undoing a join brings the bullet back" {
+    let d = typed("a\nb")
+    d.set_block(2, .Some(bullet()))
+    d.delete(sp(1, 2))
+    let _ = d.undo()
+    assert d.block_at(2) == .Some(bullet())
+}
+
+test "undoing a join brings the image back" {
+    let d = typed("a\n\nb")
+    d.set_image(2, .Some(picture()))
+    d.delete(sp(1, 2))
+    let _ = d.undo()
+    assert d.image_at(2) == .Some(picture())
+}
+
+test "typing on an image's line keeps the image, and so does undo" {
+    let d = typed("\n")
+    d.set_image(0, .Some(picture()))
+    assert d.insert(0, "x") == 1
+    assert d.text == "x\n\n"
+    assert d.image_at(2) == .Some(picture())
+    let _ = d.undo()
+    assert d.text == "\n"
+    assert d.image_at(0) == .Some(picture())
+}
+
+test "deleting whole lines leaves the next line's bullet alone" {
+    let d = typed("gone\nkept")
+    d.set_block(5, .Some(bullet()))
+    d.delete(sp(0, 5))
+    assert d.text == "kept"
+    assert d.block_at(0) == .Some(bullet())
+}
+
+test "deleting a bulleted line doesn't bullet the next one" {
+    let d = typed("item\nplain")
+    d.set_block(0, .Some(bullet()))
+    d.delete(sp(0, 5))
+    assert d.block_at(0) is .None
+    let _ = d.undo()
+    assert d.block_at(0) == .Some(bullet())
+}
+
+test "select all and delete drops images but undo restores everything" {
+    let d = typed("\nmilk")
+    d.set_image(0, .Some(picture()))
+    d.set_block(1, .Some(bullet()))
+    d.delete(sp(0, d.len()))
+    assert d.image_at(0) is .None
+    let _ = d.undo()
+    assert d.image_at(0) == .Some(picture())
+    assert d.block_at(1) == .Some(bullet())
+}
+
+test "removing an image is one undo step" {
+    let d = typed("a\n\nb")
+    d.set_image(2, .Some(picture()))
+    d.remove_image(2)
+    assert d.text == "a\nb"
+    assert d.marks.is_empty()
+    let _ = d.undo()
+    assert d.text == "a\n\nb"
+    assert d.image_at(2) == .Some(picture())
+}
+
+test "a list marker and the text it replaced undo together" {
+    let d = Document.new()
+    let _ = d.insert(0, "- ")
+    d.break_undo()
+    d.delete(sp(0, 2))
+    d.set_block_joined(0, .Some(bullet()))
+    let _ = d.undo()
+    assert d.text == "- "
+    assert d.block_at(0) is .None
+}
+
+test "a fragment pastes styles, lists and images in one step" {
+    let src = typed("hello world\n\nend")
+    src.toggle(sp(0, 5), .Bold)
+    src.set_block(0, .Some(bullet()))
+    src.set_image(12, .Some(picture()))
+    let f = src.fragment(sp(0, 13))
+    let back = Fragment.from_json(f.to_json())
+    assert back is .Some(_)
+    let d = Document.new()
+    if back is .Some(g) { assert d.paste(Span.caret(0), g) == 13 }
+    assert d.text == "hello world\n\n"
+    assert d.style_at(0).bold
+    assert !d.style_at(6).bold
+    assert d.block_at(0) == .Some(bullet())
+    assert d.image_at(12) == .Some(picture())
+    let _ = d.undo()
+    assert d.is_empty()
+    assert d.marks.is_empty()
+}
+
+test "anchors follow their words" {
+    let d = typed("The quick brown fox")
+    let id = d.anchor(sp(4, 9))
+    let _ = d.insert(0, ">> ")
+    let _ = d.insert(9, "ish")
+    let _ = d.insert(15, "!")
+    assert d.anchor_span(id) == .Some(sp(7, 15))
+    d.delete(sp(0, 3))
+    d.delete(sp(2, 6))
+    assert d.anchor_span(id) == .Some(sp(2, 8))
+    d.delete(sp(0, d.len()))
+    assert d.anchor_span(id) is .None
+}
+
+test "moving by grapheme, word and line" {
+    let t = "a👩‍👩‍👧b"
+    assert next_grapheme(t, 1) == 19
+    assert prev_grapheme(t, 19) == 1
+    let s = "hello world\nnext line"
+    assert next_word(s, 0) == 5
+    assert prev_word(s, 11) == 6
+    assert word_at(s, 8) == sp(6, 11)
+    assert word_at(s, 11) == sp(6, 11)
+    assert paragraph_at(s, 14) == sp(12, 21)
+    assert word_at("I don't know", 4) == sp(2, 7)
+    assert word_count("one  two\nthree") == 3
+}
+
+test "the stored format matches the Rust app byte for byte" {
+    assert Document.new().to_json() == "{\"v\":1,\"voice\":{\"family\":\"literata\",\"size\":16.0,\"weight\":400},\"text\":\"\",\"spans\":[]}"
+    let d = typed("Hello world")
+    d.toggle(sp(0, 5), .Bold)
+    d.toggle(sp(6, 11), .Ink(.Rose))
+    d.set_voice(Voice { family: .Quattro, size: 18.0, weight: 500 })
+    assert d.to_json() == "{\"v\":1,\"voice\":{\"family\":\"quattro\",\"size\":18.0,\"weight\":500},\"text\":\"Hello world\",\"spans\":[{\"start\":0,\"end\":5,\"bold\":true},{\"start\":6,\"end\":11,\"ink\":\"rose\"}]}"
+}
+
+test "bad formatting never costs the words" {
+    let d = Document.from_json("{\"v\":1,\"voice\":{\"family\":\"serif\",\"size\":900.0,\"weight\":0},\"text\":\"é\",\"spans\":[{\"start\":0,\"end\":1,\"bold\":true},{\"start\":0,\"end\":50,\"italic\":true}],\"paras\":[{\"at\":1,\"kind\":\"bullet\",\"indent\":0}]}")?
+    assert d.text == "é"
+    assert d.voice == Voice { size: 28.0 }
+    assert d.marks.is_empty()
+    assert (try Document.from_json("not json")) is .Err(LoadError.Damaged)
+    assert (try Document.from_json("{\"v\":2,\"text\":\"\"}")) is .Err(LoadError.Newer { version: 2 })
+}
+
+// Random edits.
+
+struct Shot { text: str, voice: Voice, runs: Vec<Run>, marks: Vec<Mark> }
+fn shot(d: Document) -> Shot { Shot { text: d.text.clone(), voice: d.voice, runs: d.runs.clone(), marks: d.marks.clone() } }
+fn same(a: Shot, b: Shot) -> bool { a.text == b.text && a.voice == b.voice && a.runs == b.runs && a.marks == b.marks }
+
+fn piece(mut t: std.Tape) -> str {
+    match t.pick(10) {
+        0 => "a", 1 => "Hello ", 2 => "x y\nz", 3 => "é", 4 => "👩‍👩‍👧", 5 => "🦀", 6 => "é", 7 => "\n", 8 => "日本語", _ => " "
+    }
+}
+
+fn step(mut d: Document, mut t: std.Tape) {
+    let a = t.pick(80)
+    let b = t.pick(80)
+    match t.pick(12) {
+        0 | 1 | 2 => { let _ = d.insert(a, piece(mut t)) }
+        3 | 4 => d.delete(Span.new(a, b))
+        5 => { let _ = d.replace(Span.new(a, b), piece(mut t)) }
+        6 => d.toggle(Span.new(a, b), match t.pick(4) { 0 => .Bold, 1 => .Italic, 2 => .Ink(.Rose), _ => .Ink(.Default) })
+        7 => d.set_block(paragraph_at(d.text, a).start, if t.bool() { .Some(bullet()) } else { .None })
+        8 => {
+            let line = paragraph_at(d.text, a)
+            if line.is_empty() { d.set_image(line.start, .Some(picture())) }
+        }
+        9 => {
+            let f = d.fragment(Span.new(a, b))
+            let _ = d.paste(Span.caret(t.pick(80)), f)
+        }
+        10 => d.remove_image(paragraph_at(d.text, a).start)
+        _ => d.break_undo()
+    }
+}
+
+fn check_invariants(d: Document) {
+    let end: u64 = 0
+    let last = Style {}
+    for r in d.runs {
+        assert r.start < r.end && r.end <= d.len() && r.start >= end
+        assert !r.style.is_plain()
+        assert !(r.start == end && r.style == last)
+        assert d.text.is_char_boundary(r.start) && d.text.is_char_boundary(r.end)
+        end = r.end
+        last = r.style
+    }
+    let prev: u64 = 0
+    for m in d.marks {
+        assert m.at >= prev
+        assert is_line_start(d.text, m.at)
+        if m.block.is_image() { assert m.at == d.len() || d.text.byte(m.at) == '\n' }
+        prev = m.at
+    }
+}
+
+test "random edits keep every invariant, and undo and redo are exact" (seed: u64, mut t: std.Tape) {
+    let d = Document.new()
+    let n = 1 + t.pick(40)
+    for _ in 0..n {
+        step(mut d, mut t)
+        check_invariants(d)
+    }
+    let end = shot(d)
+    for _ in 0..2u64 {
+        while !(d.undo() is .Nothing) { check_invariants(d) }
+        assert d.is_empty() && d.runs.is_empty() && d.marks.is_empty()
+        while !(d.redo() is .Nothing) {}
+        assert same(shot(d), end)
+    }
+    let back = Document.from_json(d.to_json())?
+    assert same(shot(back), end)
+    assert back.to_json() == d.to_json()
+}

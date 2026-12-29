@@ -1,0 +1,250 @@
+namespace daisynotes.page
+
+fn page(text: str) -> Editor needs { Ruler } {
+    let e = Editor {}
+    e.open(daisynotes.core.Document.of(text.clone()), 400.0)
+    e
+}
+fn at(mut e: Editor, a: u64, b: u64) needs { Ruler } { e.select(daisynotes.core.Span { start: a, end: b }) }
+fn kind(e: Editor, x: u64) -> Option<daisynotes.core.BlockKind> { if e.doc.block_at(x) is .Some(b) { .Some(b.kind) } else { .None } }
+
+test "typing, pausing and undoing" {
+    provide { Ruler.Even } {
+        let e = page("")
+        e.type_text("he", 1_000)
+        e.type_text("y", 1_100)
+        e.type_text(" you", 5_000)
+        assert e.doc.text == "hey you" && e.head == 7
+        e.undo()
+        assert e.doc.text == "hey" && e.head == 3
+        e.undo()
+        assert e.doc.text == ""
+        e.redo()
+        e.redo()
+        assert e.doc.text == "hey you"
+    }
+}
+
+test "shorthand makes lists, checkboxes and headings, and one undo takes it back" {
+    provide { Ruler.Even } {
+        for c in [("-", daisynotes.core.BlockKind.Bullet), ("12.", .Number), ("[]", .Todo), ("#", .Heading)] {
+            let e = page("x\n")
+            at(mut e, 2, 2)
+            e.type_text(c.0, 1)
+            e.type_text(" ", 2)
+            assert e.doc.text == "x\n"
+            assert kind(e, 2) == .Some(c.1)
+            e.undo()
+            assert e.doc.text == "x\n${c.0} "
+            assert kind(e, 2) is .None
+        }
+        let e = page("")
+        e.type_text("a-", 1)
+        e.type_text(" ", 1)
+        assert e.doc.text == "a- "
+    }
+}
+
+test "enter continues a list, then steps out of it" {
+    provide { Ruler.Even } {
+        let e = page("milk")
+        e.set_kind(.Todo, 0)
+        e.check(0)
+        at(mut e, 4, 4)
+        e.newline(1)
+        assert kind(e, 5) == .Some(daisynotes.core.BlockKind.Todo)
+        assert e.doc.block_at(0) is .Some(b) && b.done
+        assert e.doc.block_at(5) is .Some(c) && !c.done
+        e.undo()
+        assert e.doc.text == "milk" && e.doc.marks.len() == 1
+        e.redo()
+        e.indent(true)
+        e.newline(2)
+        assert e.doc.block_at(5) is .Some(d) && d.indent == 0
+        e.newline(3)
+        assert kind(e, 5) is .None
+        assert e.doc.text == "milk\n"
+    }
+}
+
+test "enter at the front of a checked item keeps the check with its words" {
+    provide { Ruler.Even } {
+        let e = page("done")
+        e.set_kind(.Todo, 0)
+        e.check(0)
+        at(mut e, 0, 0)
+        e.newline(1)
+        assert e.doc.text == "\ndone"
+        assert e.doc.block_at(0) is .Some(a) && !a.done
+        assert e.doc.block_at(1) is .Some(b) && b.done
+    }
+}
+
+test "enter after a heading starts plain text" {
+    provide { Ruler.Even } {
+        let e = page("Title")
+        e.set_kind(.Heading, 0)
+        at(mut e, 5, 5)
+        e.newline(1)
+        assert kind(e, 0) == .Some(daisynotes.core.BlockKind.Heading) && kind(e, 6) is .None
+    }
+}
+
+test "deleting stops at line breaks" {
+    provide { Ruler.Even } {
+        let e = page("one two\nthree")
+        at(mut e, 8, 8)
+        e.erase(.WordBack, 1)
+        assert e.doc.text == "one twothree"
+        e.erase(.WordBack, 1)
+        assert e.doc.text == "one three"
+        e.erase(.LineStart, 1)
+        assert e.doc.text == "three"
+        e.erase(.WordForward, 1)
+        assert e.doc.text == ""
+        e.erase(.Back, 1)
+        assert e.doc.text == ""
+    }
+}
+
+test "backspace at the front of an item outdents before it joins" {
+    provide { Ruler.Even } {
+        let e = page("a\nb")
+        at(mut e, 2, 2)
+        e.set_kind(.Bullet, 0)
+        e.indent(true)
+        e.erase(.Back, 1)
+        assert e.doc.block_at(2) is .Some(b) && b.indent == 0
+        e.erase(.Back, 1)
+        assert kind(e, 2) is .None && e.doc.text == "a\nb"
+        e.erase(.Back, 1)
+        assert e.doc.text == "ab"
+    }
+}
+
+test "a style staged at the caret applies to the next words" {
+    provide { Ruler.Even } {
+        let e = page("a ")
+        at(mut e, 2, 2)
+        e.toggle(.Bold)
+        assert e.style_now().bold
+        e.type_text("b", 1)
+        e.toggle(.Bold)
+        e.type_text("c", 1)
+        assert e.doc.style_at(2).bold && !e.doc.style_at(3).bold
+        e.toggle(.Italic)
+        e.move_by(.Left, false)
+        assert !e.style_now().italic
+    }
+}
+
+test "up and down keep their column through short lines" {
+    provide { Ruler.Even } {
+        let e = page("abcdef\nx\nabcdef")
+        at(mut e, 5, 5)
+        e.move_by(.Down, false)
+        assert e.head == 8
+        e.move_by(.Down, false)
+        assert e.head == 14
+        e.move_by(.Down, false)
+        assert e.head == 15
+        e.move_by(.Up, false)
+        e.move_by(.Up, false)
+        e.move_by(.Up, false)
+        assert e.head == 0
+    }
+}
+
+test "clicks select characters, words and lines, and drags extend them" {
+    provide { Ruler.Even } {
+        let e = page("one two\nthree four")
+        let _ = e.press(41.0, 5.0, 2, false)
+        assert e.selection() == daisynotes.core.Span { start: 4, end: 7 }
+        e.drag(1.0, 5.0)
+        assert e.selection() == daisynotes.core.Span { start: 0, end: 7 }
+        e.drag(50.0, 30.0)
+        assert e.selection() == daisynotes.core.Span { start: 4, end: 18 }
+        let _ = e.press(1.0, 30.0, 3, false)
+        assert e.selection() == daisynotes.core.Span { start: 8, end: 18 }
+        let _ = e.press(1.0, 5.0, 1, true)
+        assert e.head == 0 && e.anchor == 8
+    }
+}
+
+test "pictures insert on their own line, resize, and go away" {
+    provide { Ruler.Even } {
+        let e = page("hello")
+        at(mut e, 5, 5)
+        e.insert_picture(9, 400, 200)
+        assert e.doc.text == "hello\n\n" && e.head == 7
+        let y = e.layout.paras[1].y + 5.0
+        assert e.press(10.0, y, 1, false) == Pressed.Picture
+        assert e.press(195.0, y, 1, false) == Pressed.Handle
+        e.drag(100.0, y)
+        assert e.release()
+        assert e.doc.image_at(6) is .Some(b) && b.width == 100
+        e.erase(.Back, 1)
+        assert e.doc.text == "hello\n" && e.doc.marks.is_empty()
+        e.undo()
+        e.undo()
+        e.undo()
+        assert e.doc.text == "hello"
+    }
+}
+
+test "any sequence of actions leaves the caret in the note" (seed: u64, mut t: std.Tape) {
+    provide { Ruler.Even } {
+        let e = page("First line\n\nsecond 👩‍👩‍👧 line here")
+        let now: u64 = 0
+        for _ in 0..60u64 {
+            now += t.pick(1_000)
+            match t.pick(16) {
+                0 | 1 | 2 => e.type_text(match t.pick(6) { 0 => " ", 1 => "- ", 2 => "é", 3 => "日本", 4 => "[]", _ => "word" }, now)
+                3 => e.newline(now)
+                4 | 5 => e.erase(match t.pick(6) { 0 => .Back, 1 => .Forward, 2 => .WordBack, 3 => .WordForward, 4 => .LineStart, _ => .LineEnd }, now)
+                6 | 7 => e.move_by(match t.pick(10) { 0 => .Left, 1 => .Right, 2 => .WordLeft, 3 => .WordRight, 4 => .LineStart, 5 => .LineEnd, 6 => .Up, 7 => .Down, 8 => .PageUp, _ => .End }, t.bool())
+                8 => { let _ = e.press(t.pick(420).to_f32() - 10.0, t.pick(300).to_f32() - 20.0, t.pick(4).to_u32(), t.bool()) }
+                9 => e.drag(t.pick(420).to_f32() - 10.0, t.pick(300).to_f32() - 20.0)
+                10 => { let _ = e.release() }
+                11 => e.undo()
+                12 => e.redo()
+                13 => e.indent(t.bool())
+                14 => e.insert_picture(t.pick(3) + 1, 100, 50)
+                _ => e.toggle(if t.bool() { .Bold } else { .Italic })
+            }
+            assert e.head <= e.doc.len() && e.anchor <= e.doc.len()
+            assert e.doc.text.is_char_boundary(e.head) && e.doc.text.is_char_boundary(e.anchor)
+            assert e.scroll >= 0.0 && e.scroll <= e.max_scroll()
+            // The reused layout is the one a fresh start would make.
+            let fresh = Layout {}
+            fresh.update(e.doc, 400.0)
+            assert e.layout.words == daisynotes.core.word_count(e.doc.text)
+            assert e.layout.chars == std.text.char_count(e.doc.text)
+            assert fresh.height == e.layout.height && fresh.paras.len() == e.layout.paras.len()
+            for i in 0..fresh.paras.len() {
+                assert fresh.paras[i].start == e.layout.paras[i].start && fresh.paras[i].y == e.layout.paras[i].y
+                assert fresh.paras[i].lines.len() == e.layout.paras[i].lines.len()
+            }
+        }
+    }
+}
+
+test "rapid splits, joins and selection replacement preserve untouched paragraphs" {
+    provide { Ruler.Even } {
+        let e = page("first\nsecond\n日本語\nlast")
+        at(mut e, 9, 9)
+        for i in 0..100u64 {
+            e.newline(i)
+            assert e.layout.paras.len() == 5 && e.layout.shaped <= 2
+            e.erase(.Back, i)
+            assert e.layout.paras.len() == 4 && e.layout.shaped <= 1
+        }
+        at(mut e, 6, 12)
+        e.type_text("two\nthree", 101)
+        assert e.doc.text == "first\ntwo\nthree\n日本語\nlast"
+        assert e.layout.words == 5 && e.layout.chars == std.text.char_count(e.doc.text)
+        assert e.layout.paras[4].start == e.doc.len() - 4
+        e.undo()
+        assert e.doc.text == "first\nsecond\n日本語\nlast"
+    }
+}

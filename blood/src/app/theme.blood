@@ -1,0 +1,92 @@
+/// Colors. Every one the app draws comes from here.
+namespace daisynotes.app
+
+@derive(Copy) pub struct Palette {
+    pub dark: bool
+    pub bg: ui.Color
+    pub side: ui.Color
+    pub surface: ui.Color
+    pub ink: ui.Color
+    pub ink2: ui.Color
+    pub ink3: ui.Color
+    pub line: ui.Color
+    pub accent: ui.Color
+    pub select: ui.Color
+    pub lavender: ui.Color
+    pub moss: ui.Color
+}
+
+pub struct Preset { pub name: str, light: [u32; 3], night: [u32; 3] }
+
+/// Accent, page and ink for day, then night. Names are what earlier versions saved.
+pub fn presets() -> Vec<Preset> {
+    [
+        Preset { name: "Paper & Dusk", light: [0x1E90FF, 0xFAF8F5, 0x26221C], night: [0xE0907C, 0x171512, 0xEDE9E2] },
+        Preset { name: "Daisy", light: [0xE59A00, 0xFFFDF4, 0x2C2A22], night: [0xFFC93C, 0x14181F, 0xF3EFE2] },
+        Preset { name: "Meadow", light: [0x3B8C5A, 0xF6FAF3, 0x1F2A22], night: [0x8FD19E, 0x111814, 0xE6F0E6] },
+        Preset { name: "Codex", light: [0x0285FF, 0xFFFFFF, 0x0D0D0D], night: [0x339CFF, 0x181818, 0xFFFFFF] },
+        Preset { name: "Magazine", light: [0x111111, 0xFFFFFF, 0x111111], night: [0xFAFAFA, 0x0A0A0A, 0xFAFAFA] },
+        Preset { name: "Scarlet", light: [0xDC2626, 0xFFFFFF, 0x111111], night: [0xF43F5E, 0x0B0608, 0xF5E9EC] },
+        Preset { name: "Neon", light: [0x15803D, 0xFCFCF9, 0x0E1A12], night: [0x22C55E, 0x050807, 0xE8F5EC] },
+    ]
+}
+
+fn hex(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn palette_of(accent: u32, bg: u32, ink: u32, dark: bool) -> Palette {
+    let b = hex(bg)
+    let i = hex(ink)
+    let a = hex(accent)
+    Palette {
+        dark, bg: b, ink: i, accent: a
+        side: ui.Color.mix_srgb(b, i, if dark { 0.035 } else { 0.028 })
+        surface: if dark { ui.Color.mix_srgb(b, i, 0.075) } else { ui.Color.mix_srgb(b, hex(0xffffff), 0.85) }
+        ink2: ui.Color.mix_srgb(b, i, 0.68)
+        ink3: ui.Color.mix_srgb(b, i, 0.5)
+        line: ui.Color.mix_srgb(b, i, 0.1)
+        select: a.with_alpha(if dark { 0.26 } else { 0.18 })
+        lavender: ui.Color.mix_srgb(a, hex(0x9B8CEC), 0.55)
+        moss: if dark { hex(0x8FAE89) } else { hex(0x5F7A5A) }
+    }
+}
+
+/// The palette named `name`, or the three `accent,page,ink` hex colors in `custom`.
+pub fn palette(name: str, custom: str, dark: bool) -> Palette {
+    if name == "custom" && parse_custom(custom) is .Some(c) { return palette_of(c[0], c[1], c[2], dark) }
+    let all = presets()
+    let at: u64 = 0
+    for i in 0..all.len() { if all[i].name == name { at = i } }
+    let c = if dark { all[at].night } else { all[at].light }
+    palette_of(c[0], c[1], c[2], dark)
+}
+
+fn parse_custom(s: str) -> Option<[u32; 3]> {
+    let parts = s.split(",")
+    if parts.len() != 3 { return .None }
+    let out: [u32; 3] = [0; 3]
+    for i in 0..3u64 { out[i] = parse_hex(parts[i].trim())? }
+    .Some(out)
+}
+
+fn parse_hex(s: str) -> Option<u32> {
+    let from: u64 = if s.starts_with("#") { 1 } else { 0 }
+    let n = s.len() - from
+    if n != 6 && n != 3 { return .None }
+    let v: u32 = 0
+    for i in from..s.len() {
+        let c = s.byte(i)
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+        if n == 3 { v = v * 16 + d.to_u32() }
+    }
+    .Some(v)
+}
+
+test "theme colors parse, and bad ones fall back" {
+    assert parse_hex("#1E90FF") == .Some(0x1E90FFu32)
+    assert parse_hex("fff") == .Some(0xffffffu32)
+    assert parse_hex("nope!!") is .None
+    assert parse_custom("#111, #222, #333") == .Some([0x111111u32, 0x222222, 0x333333])
+    assert palette("custom", "junk", false).bg == palette("Paper & Dusk", "", false).bg
+    assert palette("Neon", "", true).dark
+}

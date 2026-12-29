@@ -1,0 +1,166 @@
+/// How a note is stored: `{"v":1,"voice":{..},"text":"..","spans":[..]}`, byte for byte what the
+/// Rust app wrote. `paras`, `images` and the newer `heads` are left out when empty. Checkboxes are
+/// bullets with an extra `todo` field, so an older app still opens every note.
+namespace daisynotes.core
+
+const FORMAT_VERSION: u64 = 1
+
+@derive(Copy, Eq, Show) pub enum LoadError { Damaged, Newer { version: u64 } }
+
+/// `16.0`, `13.5`: always with a decimal point.
+priv fn push_size(mut out: str, x: f32) {
+    let tenths = std.f32.round(x * 10.0).to_u64()
+    out.push("${tenths / 10}.${tenths % 10}")
+}
+
+priv fn push_style(mut out: str, s: Style) {
+    if s.bold { out.push(",\"bold\":true") }
+    if s.italic { out.push(",\"italic\":true") }
+    if s.underline { out.push(",\"underline\":true") }
+    if s.strike { out.push(",\"strike\":true") }
+    match s.ink {
+        .Default => {}
+        .Rose => out.push(",\"ink\":\"rose\"")
+        .Lavender => out.push(",\"ink\":\"lavender\"")
+        .Moss => out.push(",\"ink\":\"moss\"")
+    }
+}
+
+priv fn push_runs(mut out: str, runs: [Run]) {
+    let sep = ""
+    for r in runs {
+        out.push("$sep{\"start\":${r.start},\"end\":${r.end}")
+        push_style(mut out, r.style)
+        out.push("}")
+        sep = ","
+    }
+}
+
+priv fn push_marks(mut out: str, marks: [Mark]) {
+    let paras = ""
+    let images = ""
+    let heads = ""
+    for m in marks {
+        let b = m.block
+        match b.kind {
+            .Image => images.push(",{\"at\":${m.at},\"id\":${b.id},\"w\":${b.w},\"h\":${b.h},\"width\":${b.width}}")
+            .Heading => heads.push(",{\"at\":${m.at},\"level\":${b.indent + 1}}")
+            .Bullet => paras.push(",{\"at\":${m.at},\"kind\":\"bullet\",\"indent\":${b.indent}}")
+            .Number => paras.push(",{\"at\":${m.at},\"kind\":\"number\",\"indent\":${b.indent}}")
+            .Todo => paras.push(",{\"at\":${m.at},\"kind\":\"bullet\",\"indent\":${b.indent},\"todo\":${b.done}}")
+        }
+    }
+    if !paras.is_empty() { out.push(",\"paras\":[${paras[1..paras.len()]}]") }
+    if !images.is_empty() { out.push(",\"images\":[${images[1..images.len()]}]") }
+    if !heads.is_empty() { out.push(",\"heads\":[${heads[1..heads.len()]}]") }
+}
+
+pub fn Document.to_json(d: Document) -> str {
+    let out = "{\"v\":1,\"voice\":{\"family\":\"${d.voice.family.name()}\",\"size\":"
+    push_size(mut out, d.voice.size)
+    out.push(",\"weight\":${d.voice.weight}},\"text\":")
+    out.push(std.json.encode<str>(d.text))
+    out.push(",\"spans\":[")
+    push_runs(mut out, d.runs)
+    out.push("]")
+    push_marks(mut out, d.marks)
+    out.push("}")
+    out
+}
+
+priv fn parse_style(n: std.json.DocNode) -> Style {
+    Style {
+        bold: node_bool(n, "bold")
+        italic: node_bool(n, "italic")
+        underline: node_bool(n, "underline")
+        strike: node_bool(n, "strike")
+        ink: match node_str(n, "ink") { "rose" => .Rose, "lavender" => .Lavender, "moss" => .Moss, _ => .Default }
+    }
+}
+
+pub fn node_bool(n: std.json.DocNode, key: str) -> bool { if n.get(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+pub fn node_str(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+pub fn node_u64(n: std.json.DocNode, key: str) -> u64 { if n.get(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+
+priv fn node_u32(n: std.json.DocNode, key: str) -> u32 { std.num.min(node_u64(n, key), 0xffff_ffff).to_u32() }
+
+/// Read a stored note. Formatting that doesn't fit the text is dropped, never the words.
+pub fn Document.from_json(json: str) -> Document fails { LoadError } {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail LoadError.Damaged }
+    let root = doc.root()
+    if !root.is_object() { fail LoadError.Damaged }
+    let v = node_u64(root, "v")
+    if v > FORMAT_VERSION { fail LoadError.Newer { version: v } }
+    let text = if root.get("text") is .Some(t) && t.as_str() is .Some(s) { s } else { fail LoadError.Damaged }
+    let d = Document.of(move text)
+    if root.get("voice") is .Some(voice) {
+        let size = if voice.get("size") is .Some(x) { (x.as_f64() ?? 16.0).to_f32() } else { 16.0 }
+        let weight = node_u32(voice, "weight")
+        d.voice = Voice {
+            family: Family.parse(node_str(voice, "family"))
+            size: std.num.clamp(size, 13.0, 28.0)
+            weight: if weight == 0 { 400 } else { std.num.clamp(weight, 300, 700) }
+        }
+    }
+    if root.get("spans") is .Some(spans) {
+        let it = spans.elems()
+        while it.next(spans) is .Some(n) { d.load_run(Span.new(node_u64(n, "start"), node_u64(n, "end")), parse_style(n)) }
+    }
+    if root.get("paras") is .Some(paras) {
+        let it = paras.elems()
+        while it.next(paras) is .Some(n) {
+            let todo = n.get("todo")
+            let kind: BlockKind = if todo is .Some(_) { .Todo } else if node_str(n, "kind") == "number" { .Number } else { .Bullet }
+            d.load_mark(node_u64(n, "at"), Block { kind, indent: std.num.min(node_u32(n, "indent"), MAX_INDENT), done: node_bool(n, "todo") })
+        }
+    }
+    if root.get("images") is .Some(images) {
+        let it = images.elems()
+        while it.next(images) is .Some(n) {
+            d.load_mark(node_u64(n, "at"), Block {
+                kind: .Image, id: node_u64(n, "id"), w: node_u32(n, "w"), h: node_u32(n, "h"), width: node_u32(n, "width")
+            })
+        }
+    }
+    if root.get("heads") is .Some(heads) {
+        let it = heads.elems()
+        while it.next(heads) is .Some(n) {
+            d.load_mark(node_u64(n, "at"), Block { kind: .Heading, indent: std.num.clamp(node_u32(n, "level"), 1, 3) - 1 })
+        }
+    }
+    d.marks.sort_by_key { m => m.order() }
+    d
+}
+
+priv fn Document.load_run(mut d: Document, s: Span, style: Style) {
+    let at = d.clamp(s)
+    if !at.is_empty() { d.splice_runs(at.start, at.len(), at.len(), [Run { start: at.start, end: at.end, style }]) }
+}
+
+priv fn Document.load_mark(mut d: Document, at: u64, block: Block) {
+    if at > d.text.len() || !d.text.is_char_boundary(at) || !is_line_start(d.text, at) { return }
+    if block.is_image() {
+        // An image needs an empty line of its own, or it would hide the words there.
+        if at < d.text.len() && d.text.byte(at) != '\n' { return }
+        if d.image_at(at) is .Some(_) { return }
+    } else if d.block_at(at) is .Some(_) { return }
+    d.marks.push(Mark { at, block })
+}
+
+// The clipboard flavor shared with the Rust app.
+
+pub fn Fragment.to_json(f: Fragment) -> str {
+    let out = "{\"v\":1,\"text\":"
+    out.push(std.json.encode<str>(f.text))
+    out.push(",\"spans\":[")
+    push_runs(mut out, f.runs)
+    out.push("]")
+    push_marks(mut out, f.marks)
+    out.push("}")
+    out
+}
+
+pub fn Fragment.from_json(json: str) -> Option<Fragment> {
+    let d = Document.from_json(json) catch { LoadError.Damaged | LoadError.Newer { .. } => return .None }
+    .Some(Fragment { text: d.text.clone(), runs: d.runs.clone(), marks: d.marks.clone() })
+}

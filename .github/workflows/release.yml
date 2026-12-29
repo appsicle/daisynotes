@@ -5,15 +5,8 @@
 #    become `releases/latest`, so the landing page's download button keeps
 #    serving the notarized stable build.
 #
-# 2. A v* tag → a stable release. scripts/release.sh (run locally, where
-#    the Developer ID certificate and notary credentials live) creates the
-#    release with notarized assets BEFORE pushing the tag; CI then sees the
-#    release already exists and leaves it alone. If a tag is pushed bare,
-#    CI creates the release itself with ad-hoc-signed assets as a fallback.
-#
-# Marketing-only pushes are skipped here (they deploy via marketing.yml). The
-# paths-ignore below applies to branch pushes only — GitHub does not evaluate
-# path filters for tag pushes, so v* tags always build.
+# 2. Stable releases are published locally with scripts/release.sh.
+#    Tags must never publish an ad-hoc build over a signed release.
 
 name: release
 on:
@@ -22,7 +15,6 @@ on:
     paths-ignore:
       - "marketing/**"
       - ".github/workflows/marketing.yml"
-    tags: ["v*"]
 
 permissions:
   contents: write
@@ -33,13 +25,19 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-14 # Apple silicon
+    runs-on: macos-15 # Apple silicon, and the oldest macOS Blood supports
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Blood toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.26
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cd blood && blood test
 
       - name: DMG styling deps
         run: pipx install dmgbuild
@@ -52,23 +50,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+          VERSION=$(sed -n 's/^ *version: "\(.*\)"/\1/p' blood/package.blood)
 
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "release $TAG already exists (created locally, notarized) — not touching its assets"
-              exit 0
-            fi
-            gh release create "$TAG" dist/DaisyNotes.dmg dist/DaisyNotes.zip \
-              --title "Daisy Notes ${TAG#v}" \
-              --generate-notes
-          else
-            TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
-            SHORT_SHA=$(git rev-parse --short HEAD)
-            gh release create "$TAG" dist/DaisyNotes.dmg dist/DaisyNotes.zip \
-              --prerelease \
-              --target "$GITHUB_SHA" \
-              --title "Daisy Notes ${VERSION} (build ${GITHUB_RUN_NUMBER}, ${SHORT_SHA})" \
-              --notes "Automatic build of \`${SHORT_SHA}\` from \`main\`. Ad-hoc signed — for testing; grab the latest stable release for the notarized app."
-          fi
+          TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          gh release create "$TAG" dist/DaisyNotes.dmg dist/DaisyNotes.zip \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Daisy Notes ${VERSION} (build ${GITHUB_RUN_NUMBER}, ${SHORT_SHA})" \
+            --notes "Automatic build of \`${SHORT_SHA}\` from \`main\`. Ad-hoc signed — for testing; grab the latest stable release for the notarized app."

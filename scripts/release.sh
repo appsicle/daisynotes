@@ -9,10 +9,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+VERSION=$(sed -n 's/^ *version: "\(.*\)"/\1/p' blood/package.blood)
 TAG="v${VERSION}"
 
 scripts/package.sh "${1:-}"
+
+# Never publish a testing build as the stable download or automatic update.
+xcrun stapler validate dist/DaisyNotes.app
+xcrun stapler validate dist/DaisyNotes.dmg
+third_party/Sparkle/bin/sign_update dist/DaisyNotes.zip >/dev/null
 
 if ! git rev-parse "$TAG" >/dev/null 2>&1; then
   git tag -a "$TAG" -m "Daisy Notes $VERSION"
@@ -41,7 +46,7 @@ ZIP_NAME="DaisyNotes-${VERSION}.zip"
 cp dist/DaisyNotes.zip "dist/${ZIP_NAME}"
 ENCLOSURE="https://github.com/appsicle/daisynotes/releases/download/updates/${ZIP_NAME}"
 MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" \
-  dist/DaisyNotes.app/Contents/Info.plist 2>/dev/null || echo 13.0)
+  dist/DaisyNotes.app/Contents/Info.plist 2>/dev/null || echo 15.0)
 PUBDATE=$(date -u "+%a, %d %b %Y %H:%M:%S +0000")
 
 cat > dist/appcast.xml <<XML

@@ -1,0 +1,117 @@
+/// Drives the real app offscreen, for tests and screenshots. A script is lines of
+/// `type words`, `key cmd+left`, `do Bold`, `click x y`, `wait ms`, `size w h` or `shot file.png`.
+/// Headless by default. With DAISYNOTES_TRACE and a separate data directory, use a live window.
+/// Use down/move/up x y, wheel points, rawkey code modifiers, or switch row for stress tests.
+namespace daisynotes.dev
+
+pub struct Step { verb: str, rest: str }
+
+pub fn steps(script: str) -> Vec<Step> {
+    let out: Vec<Step> = [Step { verb: "wait", rest: "50" }]
+    for l in script.split("\n") {
+        let line = l.trim()
+        if line.is_empty() { continue }
+        let (_, b) = std.text.next_word(line, 0)
+        out.push(Step { verb: line[0..b].clone(), rest: if b < line.len() { line[b + 1..line.len()].clone() } else { "" } })
+    }
+    out
+}
+
+fn number(s: str, i: u64) -> f32 {
+    let parts = std.text.split_whitespace(s)
+    if i >= parts.len() { return 0.0 }
+    (std.num.parse_f64(parts[i]) catch { std.Malformed { .. } => 0.0 }).to_f32()
+}
+
+fn key(s: str) -> (ui.KeyIn, ui.Mods) {
+    let m = ui.Mods {}
+    let k: ui.KeyIn = .Escape
+    for part in s.split("+") {
+        match part {
+            "cmd" => m.cmd = true
+            "shift" => m.shift = true
+            "opt" => m.opt = true
+            "ctrl" => m.ctrl = true
+            "left" => k = .Left
+            "right" => k = .Right
+            "up" => k = .Up
+            "down" => k = .Down
+            "enter" => k = .Enter
+            "tab" => k = .Tab
+            "esc" => k = .Escape
+            "space" => k = .Space
+            "backspace" => k = .Backspace
+            "delete" => k = .Delete
+            _ => if part.len() == 1 { k = .Char { ch: part.byte(0).to_u32() } }
+        }
+    }
+    (k, m)
+}
+
+/// Returns true when the step is finished.
+pub fn play(s: Step, host: u64, since: u64, mut r: ui.app.Runner<ui.app.Main, daisynotes.app.Msg>, mut st: daisynotes.app.State) -> bool needs { ui.WindowHost, daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    match s.verb {
+        "type" => for c in s.rest.chars() { let _ = ui.WindowHost.post_event(host, ui.engine.EV_TEXT.to_u64(), 0, 0, c.to_i64()) }
+        "key" => {
+            let (k, m) = key(s.rest)
+            daisynotes.deliver(mut r, mut st, .Key { key: k, mods: m })
+        }
+        "do" => if daisynotes.app.Command.named(s.rest) is .Some(c) { daisynotes.deliver(mut r, mut st, .Do(c)) } else { std.sys.Stdio.eprintln("no command ${s.rest}") }
+        "click" => {
+            let x = (number(s.rest, 0) * 16.0).to_i64()
+            let y = (number(s.rest, 1) * 16.0).to_i64()
+            let _ = ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0, x, y)
+            let _ = ui.WindowHost.post_event(host, ui.engine.EV_DOWN.to_u64(), 0, x, y)
+            let _ = ui.WindowHost.post_event(host, ui.engine.EV_UP.to_u64(), 0, x, y)
+        }
+        "down" | "up" => {
+            let kind = if s.verb == "down" { ui.engine.EV_DOWN } else { ui.engine.EV_UP }
+            let _ = ui.WindowHost.post_event(host, kind.to_u64(), 0, (number(s.rest, 0) * 16.0).to_i64(), (number(s.rest, 1) * 16.0).to_i64())
+        }
+        "rawkey" => { let _ = ui.WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), number(s.rest, 1).to_u64(), number(s.rest, 0).to_i64(), 0) }
+        "wheel" => { let _ = ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0, 0, (number(s.rest, 0) * -16.0).to_i64()) }
+        "move" => { let _ = ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0, (number(s.rest, 0) * 16.0).to_i64(), (number(s.rest, 1) * 16.0).to_i64()) }
+        "select" => st.ed.select(daisynotes.core.Span.new(number(s.rest, 0).to_u64(), number(s.rest, 1).to_u64()))
+        "web" => {
+            let action: daisynotes.app.WebAction = match s.rest {
+                "pin" => .Pin(0), "saved" => .Saved, "toggle" => .Toggle, "related" => .Related(0), _ => .Retry
+            }
+            daisynotes.deliver(mut r, mut st, .Web(action))
+        }
+        "unkeyed" => st.web.keyed = false
+        "webstate" => std.sys.Stdio.eprintln("cards=${st.web.cards.len()} images=${st.web.textures.len()} visible=${st.web.shown} pins=${st.web.pins.len()} busy=${st.web.busy} status=${st.web.message}")
+        "switch" => {
+            let i = number(s.rest, 0).to_u64()
+            if i < st.entries.len() {
+                let id = st.entries[i].id.clone()
+                daisynotes.deliver(mut r, mut st, .OpenNote(move id))
+            }
+        }
+        "query" => daisynotes.deliver(mut r, mut st, .Query(s.rest.clone()))
+        "find" => daisynotes.deliver(mut r, mut st, .FindText(s.rest.clone()))
+        "size" => { let _ = r.with_window(ui.app.MAIN) { mut w => w.set_logical_size(number(s.rest, 0).to_u32(), number(s.rest, 1).to_u32()) } }
+        // Frames keep running meanwhile, so animations finish.
+        "wait" => if std.sys.Clock.now() < since + number(s.rest, 0).to_u64() * 1_000_000 {
+            std.sys.Clock.sleep(std.time.millis(4))
+            return false
+        }
+        // Counts only: safe to run on real notes.
+        "census" => {
+            let same: u64 = 0
+            let locked: u64 = 0
+            let ids = st.entries.map { e => e.id.clone() }
+            for id in ids {
+                let stored = st.db.load(id) catch { daisynotes.store.Error.Unopened | daisynotes.store.Error.Failed | daisynotes.store.Error.Newer => .None }
+                st.show(id.clone())
+                if !st.locked.is_empty() { locked += 1 } else if stored is .Some(j) && j == st.ed.doc.to_json() { same += 1 }
+            }
+            std.sys.Stdio.eprintln("${ids.len()} notes, $same byte-identical after loading, $locked unreadable")
+        }
+        "print" => std.sys.Stdio.eprintln(st.ed.doc.to_json())
+        "shot" => { let _ = r.with_window(ui.app.MAIN) { mut w => if !w.screenshot(s.rest) { std.sys.Stdio.eprintln("no shot ${s.rest}") } } }
+        _ => std.sys.Stdio.eprintln("no step ${s.verb}")
+    }
+    st.arrange()
+    r.invalidate_all()
+    true
+}

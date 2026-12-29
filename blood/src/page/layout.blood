@@ -1,0 +1,453 @@
+/// Turning a note into lines on a page, and pixels back into offsets.
+///
+/// Widths come from a `Ruler`, so tests use a fixed one and the app asks Core Text. Paragraphs
+/// keep their layout until their own text or styles change: a keystroke lays out one paragraph.
+namespace daisynotes.page
+
+/// Measures one stretch of text. `face` is 0 regular, 1 bold, 2 italic, 3 bold italic.
+pub service Ruler { fn width(text: str, size: f32, face: u32) -> f32 from {} }
+
+/// Every character is half its point size wide.
+pub layer Ruler.Even: Ruler {
+    fn width(text: str, size: f32, _face: u32) -> f32 { std.text.char_count(text).to_f32() * size * 0.5 }
+}
+
+pub fn face_of(s: daisynotes.core.Style) -> u32 { (if s.bold { 1 } else { 0 }) + (if s.italic { 2 } else { 0 }) }
+
+/// Same-styled text on one line, at `x` from the line's left edge.
+@derive(Copy) pub struct Seg { pub start: u64, pub end: u64, pub x: f32, pub w: f32, pub style: daisynotes.core.Style }
+
+/// One visual line. Offsets are relative to its paragraph.
+pub struct Line { pub start: u64, pub end: u64, pub segs: Vec<Seg> }
+
+pub struct Para {
+    pub start: u64
+    pub len: u64
+    pub y: f32 = 0.0
+    pub h: f32 = 0.0
+    /// Space above the first line, included in `h`.
+    pub pad: f32 = 0.0
+    pub inset: f32 = 0.0
+    pub size: f32 = 0.0
+    pub line_h: f32 = 0.0
+    pub block: Option<daisynotes.core.Block> = .None
+    pub image: Option<daisynotes.core.Block> = .None
+    pub image_w: f32 = 0.0
+    pub image_h: f32 = 0.0
+    pub ordinal: u64 = 0
+    pub lines: Vec<Line> = []
+    priv words: u64 = 0
+    priv chars: u64 = 0
+    priv key: u64 = 0
+}
+
+pub struct Layout {
+    pub paras: Vec<Para> = []
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub words: u64 = 0
+    pub chars: u64 = 0
+    /// Paragraphs laid out by the last update.
+    pub shaped: u64 = 0
+    priv marked: bool = false
+    priv widths: Map<u64, f32> = Map.new()
+    /// Family and weight, which decide widths along with the size.
+    priv voice: u64 = 0
+}
+
+pub const LEADING: f32 = 1.65
+pub const GUTTER: f32 = 26.0
+pub const INDENT: f32 = 22.0
+pub const IMAGE_GAP: f32 = 10.0
+
+@derive(Copy, Eq, Show) pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x) * 0x0000_0100_0000_01b3 }
+
+@overflow(wrap)
+priv fn hash_text(h: u64, text: str, a: u64, b: u64) -> u64 {
+    let out = h
+    for i in a..b { out = (out ^ text.byte(i).to_u64()) * 0x0000_0100_0000_01b3 }
+    out
+}
+
+const SEED: u64 = 0xcbf2_9ce4_8422_2325
+
+priv fn style_bits(s: daisynotes.core.Style) -> u64 {
+    let ink: u64 = match s.ink { .Default => 0, .Rose => 1, .Lavender => 2, .Moss => 3 }
+    face_of(s).to_u64() + (if s.underline { 4 } else { 0 }) + (if s.strike { 8 } else { 0 }) + ink * 16
+}
+
+/// Heading sizes, as multiples of the note's own.
+priv fn block_scale(b: Option<daisynotes.core.Block>) -> f32 {
+    if b is .Some(x) && x.kind is .Heading { match x.indent { 0 => 1.6, 1 => 1.3, _ => 1.12 } } else { 1.0 }
+}
+
+priv fn block_inset(b: Option<daisynotes.core.Block>) -> f32 {
+    if b is .Some(x) && x.is_list() { GUTTER + x.indent.to_f32() * INDENT } else { 0.0 }
+}
+
+/// The style a run is drawn in: headings are always bold.
+pub fn drawn(s: daisynotes.core.Style, b: Option<daisynotes.core.Block>) -> daisynotes.core.Style {
+    if b is .Some(x) && x.kind is .Heading { daisynotes.core.Style { bold: true, ..s } } else { s }
+}
+
+priv fn Layout.word(mut l: Layout, text: str, a: u64, b: u64, size: f32, face: u32) -> f32 needs { Ruler } {
+    if a >= b { return 0.0 }
+    let key = hash_text(mix(mix(mix(SEED, l.voice), (size * 64.0).to_u64()), face.to_u64()), text, a, b)
+    if l.widths.lookup(key) is .Some(w) { return w }
+    let w = measure(text, a, b, size, face)
+    // One note's vocabulary is far smaller than this. A paste of noise shouldn't grow it forever.
+    if l.widths.len() > 60_000 { l.widths = Map.new() }
+    l.widths.insert(key, w)
+    w
+}
+
+/// Where the next piece ends: a word with its trailing spaces, cut at a style change by the caller.
+priv fn piece_end(text: str, at: u64, limit: u64) -> (u64, u64) {
+    let i = at
+    while i < limit {
+        let c = std.text.decode_char(text, i)
+        if c.c == ' ' || c.c == '\t' { break }
+        // Chinese and Japanese break between any two characters.
+        let wide = (c.c >= 0x3040 && c.c <= 0x30ff) || (c.c >= 0x3400 && c.c <= 0x9fff)
+        if wide && i > at { break }
+        i += c.len
+        if wide || c.c == '-' || c.c == 0x2014 { break }
+    }
+    let word = i
+    while i < limit && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    (word, i)
+}
+
+/// Break `text[a..b]` into lines no wider than `width`.
+priv fn Layout.wrap(mut l: Layout, text: str, a: u64, b: u64, tiles: [daisynotes.core.Run], size: f32, width: f32) -> Vec<Line> needs { Ruler } {
+    let lines: Vec<Line> = []
+    let segs: Vec<Seg> = []
+    let line_start = a
+    let x: f32 = 0.0
+    let at = a
+    while at < b {
+        let (word, next) = piece_end(text, at, b)
+        let ink = l.span_width(text, at, word, tiles, size)
+        if x + ink > width && at > line_start {
+            lines.push(Line { start: line_start - a, end: at - a, segs: move segs })
+            segs = []
+            line_start = at
+            x = 0.0
+        }
+        if ink > width {
+            // One word wider than the page: break it between characters.
+            let p = at
+            while p < word {
+                let q = daisynotes.core.next_grapheme(text, p)
+                let w = l.span_width(text, p, q, tiles, size)
+                if x + w > width && p > line_start {
+                    lines.push(Line { start: line_start - a, end: p - a, segs: move segs })
+                    segs = []
+                    line_start = p
+                    x = 0.0
+                }
+                l.place(text, p, q, a, tiles, size, mut segs, mut x)
+                p = q
+            }
+            l.place(text, word, next, a, tiles, size, mut segs, mut x)
+        } else {
+            l.place(text, at, next, a, tiles, size, mut segs, mut x)
+        }
+        at = next
+    }
+    lines.push(Line { start: line_start - a, end: b - a, segs: move segs })
+    lines
+}
+
+priv fn Layout.span_width(mut l: Layout, text: str, a: u64, b: u64, tiles: [daisynotes.core.Run], size: f32) -> f32 needs { Ruler } {
+    let w: f32 = 0.0
+    for t in tiles {
+        if t.end <= a { continue }
+        if t.start >= b { break }
+        w += l.word(text, std.num.max(a, t.start), std.num.min(b, t.end), size, face_of(t.style))
+    }
+    w
+}
+
+/// Append `text[a..b]` to the line being built, extending the last segment when styles match.
+priv fn Layout.place(mut l: Layout, text: str, a: u64, b: u64, base: u64, tiles: [daisynotes.core.Run], size: f32, mut segs: Vec<Seg>, mut x: f32) needs { Ruler } {
+    for t in tiles {
+        if t.end <= a { continue }
+        if t.start >= b { break }
+        let from = std.num.max(a, t.start)
+        let to = std.num.min(b, t.end)
+        let w = l.word(text, from, to, size, face_of(t.style))
+        let n = segs.len()
+        if n > 0 && segs[n - 1].end == from - base && segs[n - 1].style == t.style {
+            segs[n - 1].end = to - base
+            segs[n - 1].w += w
+        } else {
+            segs.push(Seg { start: from - base, end: to - base, x, w, style: t.style })
+        }
+        x += w
+    }
+}
+
+/// Lay `d` out in a column `width` points wide, reusing every paragraph that hasn't changed.
+pub fn Layout.update(mut l: Layout, d: daisynotes.core.Document, width: f32) needs { Ruler } {
+    l.rebuild(d, width, 0, 0)
+}
+
+/// A single replacement can only touch the paragraphs containing the old span.
+/// Lists and images can also change adjacent markers, so take the full path there.
+fn Layout.edited(mut l: Layout, d: daisynotes.core.Document, span: daisynotes.core.Span) needs { Ruler } {
+    if l.paras.is_empty() || !d.marks.is_empty() || l.marked {
+        l.update(d, l.width)
+        return
+    }
+    let first = l.para_at(span.start)
+    let tail = l.paras.len() - l.para_at(span.end) - 1
+    l.rebuild(d, l.width, first, tail)
+}
+
+priv fn Layout.rebuild(mut l: Layout, d: daisynotes.core.Document, width: f32, first: u64, tail: u64) needs { Ruler } {
+    let old = std.mem.replace(mut l.paras, [])
+    l.marked = !d.marks.is_empty()
+    l.words = 0
+    l.chars = 0
+    l.shaped = 0
+    l.width = width
+    l.voice = d.voice.weight.to_u64() * 8 + (match d.voice.family { .Literata => 0, .Inter => 1, .Quattro => 2, .Mono => 3 })
+    let base = mix(mix(mix(SEED, (width * 4.0).to_u64()), (d.voice.size * 8.0).to_u64()), l.voice)
+    let paras: Vec<Para> = Vec.with_capacity(old.len() + 1)
+    let y: f32 = 0.0
+    let at: u64 = 0
+    let ri: u64 = 0
+    let mi: u64 = 0
+    let counts: [u64; 9] = [0; 9]
+    let start = if first == 0 { 0 } else { old[first].start }
+    let limit = d.len()
+    if tail > 0 {
+        let last = old[old.len() - 1]
+        limit -= last.start + last.len - old[old.len() - tail].start + 1
+    }
+    let n_lines: u64 = first + 1 + tail
+    for i in start..limit { if d.text.byte(i) == '\n' { n_lines += 1 } }
+    l.chars = n_lines - 1
+    for index in 0..n_lines {
+        if index < first || index >= n_lines - tail {
+            let i = if index < first { index } else { old.len() - (n_lines - index) }
+            let kept = std.mem.replace(mut old[i], Para { start: 0, len: 0 })
+            kept.start = at
+            kept.y = y
+            y += kept.h
+            at += kept.len + 1
+            l.words += kept.words
+            l.chars += kept.chars
+            paras.push(move kept)
+            continue
+        }
+        let end = at
+        while end < d.text.len() && d.text.byte(end) != '\n' { end += 1 }
+        let block: Option<daisynotes.core.Block> = .None
+        let image: Option<daisynotes.core.Block> = .None
+        while mi < d.marks.len() && d.marks[mi].at <= at {
+            if d.marks[mi].at == at { if d.marks[mi].block.is_image() { image = .Some(d.marks[mi].block) } else { block = .Some(d.marks[mi].block) } }
+            mi += 1
+        }
+        while ri < d.runs.len() && d.runs[ri].end <= at { ri += 1 }
+        let key = hash_text(mix(base, if at == 0 { 1 } else { 0 }), d.text, at, end)
+        let r = ri
+        while r < d.runs.len() && d.runs[r].start < end {
+            key = mix(mix(mix(key, std.num.max(d.runs[r].start, at) - at), std.num.min(d.runs[r].end, end) - at), style_bits(d.runs[r].style))
+            r += 1
+        }
+        if block is .Some(b) { key = mix(key, 100 + b.indent.to_u64() + (match b.kind { .Heading => 50, .Image => 0, _ => 20 })) }
+        if image is .Some(b) { key = mix(mix(mix(key, b.id), b.w.to_u64() << 32 | b.h.to_u64()), b.width.to_u64()) }
+
+        let ordinal: u64 = 0
+        if block is .Some(b) && b.is_list() {
+            let depth = std.num.min(b.indent.to_u64(), 8)
+            for k in depth + 1..9u64 { counts[k] = 0 }
+            if b.kind is .Number {
+                counts[depth] += 1
+                ordinal = counts[depth]
+            } else { counts[depth] = 0 }
+        } else { counts = [0; 9] }
+
+        let from_back = old.len() + index
+        let hit: Option<u64> = if index < old.len() - tail && old[index].key == key { .Some(index) }
+            else if from_back >= n_lines && from_back - n_lines >= first && from_back - n_lines < old.len() - tail && old[from_back - n_lines].key == key { .Some(from_back - n_lines) }
+            else { .None }
+        let p = if hit is .Some(i) {
+            Para { start: at, len: end - at, y, block, image, ordinal, ..std.mem.replace(mut old[i], Para { start: 0, len: 0 }) }
+        } else {
+            l.shaped += 1
+            let size = d.voice.size * block_scale(block)
+            let line_h = std.f32.round(size * (if size > d.voice.size { 1.35 } else { LEADING }))
+            let inset = block_inset(block)
+            let tiles = d.tiles(daisynotes.core.Span { start: at, end }).map { t => daisynotes.core.Run { start: t.start, end: t.end, style: drawn(t.style, block) } }
+            let lines = l.wrap(d.text, at, end, tiles, size, std.num.max(width - inset, 40.0))
+            let pad = if size > d.voice.size && at > 0 { std.f32.round(size * 0.55) } else { 0.0 }
+            let h = pad + lines.len().to_f32() * line_h
+            let iw: f32 = 0.0
+            let ih: f32 = 0.0
+            if image is .Some(b) {
+                let known = b.w > 0 && b.h > 0
+                let nw: f32 = if known { b.w.to_f32() } else { 4.0 }
+                let nh: f32 = if known { b.h.to_f32() } else { 3.0 }
+                let want = if b.width > 0 { b.width.to_f32() } else if b.w > 0 { b.w.to_f32() / 2.0 } else { width }
+                iw = std.num.min(want, width)
+                ih = iw * nh / nw
+                h = ih + IMAGE_GAP * 2.0
+            }
+            let part = d.text[at..end].clone()
+            let words = daisynotes.core.word_count(part)
+            let chars = std.text.char_count(part)
+            Para { start: at, len: end - at, words, chars, y, h, pad, inset, size, line_h, block, image, image_w: iw, image_h: ih, ordinal, lines: move lines, key }
+        }
+        l.words += p.words
+        l.chars += p.chars
+        y += p.h
+        paras.push(move p)
+        at = end + 1
+    }
+    l.paras = move paras
+    l.height = y
+}
+
+/// The paragraph holding `at`.
+pub fn Layout.para_at(l: Layout, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = l.paras.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if l.paras[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The paragraph drawn at height `y`.
+pub fn Layout.para_at_y(l: Layout, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = l.paras.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if l.paras[mid].y <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// A caret on a wrap point belongs to the line it starts.
+priv fn Para.line_of(p: Para, rel: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.lines.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rel < p.lines[mid].end { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+priv fn measure(text: str, a: u64, b: u64, size: f32, face: u32) -> f32 needs { Ruler } {
+    let part = text[a..b].clone()
+    Ruler.width(part, size, face)
+}
+
+/// How far into the line `rel` sits, in points.
+priv fn x_in(p: Para, line: Line, text: str, rel: u64) -> f32 needs { Ruler } {
+    let x: f32 = 0.0
+    for s in line.segs {
+        if rel <= s.start { break }
+        if rel >= s.end { x = s.x + s.w } else { return s.x + measure(text, p.start + s.start, p.start + rel, p.size, face_of(s.style)) }
+    }
+    x
+}
+
+/// The caret's box at `at`, from the top left of the column.
+pub fn Layout.caret(l: Layout, text: str, at: u64) -> Box needs { Ruler } {
+    if l.paras.is_empty() { return Box { x: 0.0, y: 0.0, w: 2.0, h: 20.0 } }
+    let p = l.paras[l.para_at(at)]
+    let rel = std.num.min(at - std.num.min(at, p.start), p.len)
+    let i = p.line_of(rel)
+    if p.image is .Some(_) { return Box { x: p.image_w + 4.0, y: p.y + IMAGE_GAP, w: 2.0, h: p.image_h } }
+    Box { x: p.inset + x_in(p, p.lines[i], text, rel), y: p.y + p.pad + i.to_f32() * p.line_h, w: 2.0, h: p.line_h }
+}
+
+/// The offset nearest to a point.
+pub fn Layout.hit(l: Layout, text: str, x: f32, y: f32) -> u64 needs { Ruler } {
+    if l.paras.is_empty() || y < 0.0 { return 0 }
+    if y >= l.height { return text.len() }
+    let p = l.paras[l.para_at_y(y)]
+    if p.image is .Some(_) || p.lines.is_empty() { return p.start }
+    let i = std.num.min((above_zero(y - p.y - p.pad) / p.line_h).to_u64(), p.lines.len() - 1)
+    let line = p.lines[i]
+    let want = x - p.inset
+    if want <= 0.0 { return p.start + line.start }
+    // On a wrapped line, stay before the space that ends it: past it is the next line.
+    let stop = if i + 1 < p.lines.len() { daisynotes.core.prev_grapheme(text, p.start + line.end) } else { p.start + line.end }
+    for s in line.segs {
+        if want > s.x + s.w { continue }
+        // Halve the segment until one character is left. Widths only grow, so this is exact.
+        let lo = p.start + s.start
+        let hi = p.start + s.end
+        let left = s.x
+        let right: Option<f32> = .None
+        while daisynotes.core.next_grapheme(text, lo) < hi {
+            let mid = daisynotes.core.snap(text, (lo + hi) / 2)
+            if mid <= lo { mid = daisynotes.core.next_grapheme(text, lo) }
+            // `snap` lands on a character, which can be inside an emoji cluster.
+            let before = daisynotes.core.prev_grapheme(text, mid)
+            if daisynotes.core.next_grapheme(text, before) > mid { mid = before }
+            if mid <= lo { break }
+            let measured = s.x + measure(text, p.start + s.start, mid, p.size, face_of(s.style))
+            if measured <= want { lo = mid; left = measured } else { hi = mid; right = .Some(measured) }
+        }
+        let next = daisynotes.core.next_grapheme(text, lo)
+        // Reuse the widths already measured during the search on every drag event.
+        let b = if next == hi && right is .Some(w) { w } else { s.x + measure(text, p.start + s.start, next, p.size, face_of(s.style)) }
+        return std.num.min(if want - left < b - want { lo } else { next }, stop)
+    }
+    stop
+}
+
+priv fn above_zero(x: f32) -> f32 { if x > 0.0 { x } else { 0.0 } }
+
+/// The visual line holding `at`, for Home, End and deleting to the line's start.
+pub fn Layout.line_span(l: Layout, at: u64) -> daisynotes.core.Span {
+    if l.paras.is_empty() { return daisynotes.core.Span.caret(at) }
+    let p = l.paras[l.para_at(at)]
+    let i = p.line_of(std.num.min(at - p.start, p.len))
+    daisynotes.core.Span { start: p.start + p.lines[i].start, end: p.start + p.lines[i].end }
+}
+
+/// Boxes behind a selection, one per visual line between `top` and `bottom`.
+pub fn Layout.boxes(l: Layout, text: str, s: daisynotes.core.Span, top: f32, bottom: f32) -> Vec<Box> needs { Ruler } {
+    let out: Vec<Box> = []
+    if s.is_empty() || l.paras.is_empty() { return out }
+    let i = std.num.max(l.para_at(s.start), l.para_at_y(top))
+    while i < l.paras.len() {
+        let p = l.paras[i]
+        i += 1
+        if p.start >= s.end || p.y > bottom { break }
+        let tail = p.size * 0.4
+        if p.image is .Some(_) {
+            if s.start <= p.start { out.push(Box { x: 0.0, y: p.y, w: p.image_w, h: p.h }) }
+            continue
+        }
+        for k in 0..p.lines.len() {
+            let line = p.lines[k]
+            let a = p.start + line.start
+            let b = p.start + line.end
+            let last = k + 1 == p.lines.len()
+            let y = p.y + p.pad + k.to_f32() * p.line_h
+            if y + p.line_h < top || y > bottom { continue }
+            let from = std.num.max(a, s.start)
+            let to = std.num.min(b, s.end)
+            let runs_on = s.end > b
+            if from > to || (from == to && !(last && runs_on && s.start <= b)) { continue }
+            let x0 = p.inset + x_in(p, line, text, from - p.start)
+            let x1 = p.inset + x_in(p, line, text, to - p.start) + (if runs_on && last { tail } else { 0.0 })
+            out.push(Box { x: x0, y, w: std.num.max(x1 - x0, 2.0), h: p.line_h })
+        }
+    }
+    out
+}

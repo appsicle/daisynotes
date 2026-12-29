@@ -1,0 +1,23 @@
+Package {
+    name: "daisynotes"
+    version: "0.2.0"
+    entry: "daisynotes.main"
+    src: "src"
+    toolchain: "0.0.26"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    ffi: .Some { value: Ffi {
+        symbols: ["daisy_*"]
+        macos: Link {
+            c_sources: ["src/native/store.c", "src/native/mac.m", "src/native/web.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Wno-deprecated-declarations"]
+            libs: ["sqlite3"]
+            frameworks: ["AppKit", "Foundation", "ImageIO", "Security", "UniformTypeIdentifiers", "Metal", "MetalKit"]
+        }
+    } }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+    ]
+}

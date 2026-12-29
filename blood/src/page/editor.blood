@@ -1,0 +1,449 @@
+/// The page: a document, its layout, a caret, and what each key and click does to them.
+/// Knows nothing about windows or storage.
+namespace daisynotes.page
+
+@derive(Copy, Eq, Show) pub enum Grain { Char, Word, Line }
+
+pub struct Editor {
+    pub doc: daisynotes.core.Document = daisynotes.core.Document.new()
+    pub layout: Layout = Layout {}
+    /// The caret is at `head`. `anchor` is the selection's other end.
+    pub head: u64 = 0
+    pub anchor: u64 = 0
+    pub scroll: f32 = 0.0
+    pub view_h: f32 = 600.0
+    /// Unfinished input-method text, shown at the caret but not yet part of the note.
+    pub composing: str = ""
+    /// The picture clicked on, by its paragraph's start.
+    pub picture: Option<u64> = .None
+    pub picture_w: Option<f32> = .None
+    pub dragging: bool = false
+    priv grain: Grain = .Char
+    priv origin: daisynotes.core.Span = daisynotes.core.Span { start: 0, end: 0 }
+    priv goal_x: Option<f32> = .None
+    /// A style chosen with nothing selected, waiting for the next character.
+    priv staged: Option<daisynotes.core.Style> = .None
+    priv edited_ms: u64 = 0
+}
+
+pub fn Editor.new() -> Editor { Editor {} }
+
+pub const TOP: f32 = 112.0
+pub const BOTTOM: f32 = 220.0
+const UNDO_PAUSE_MS: u64 = 750
+
+pub fn Editor.selection(e: Editor) -> daisynotes.core.Span { daisynotes.core.Span.new(e.head, e.anchor) }
+pub fn Editor.has_selection(e: Editor) -> bool { e.head != e.anchor }
+
+/// Show another note from its top.
+pub fn Editor.open(mut e: Editor, move d: daisynotes.core.Document, width: f32) needs { Ruler } {
+    e.doc = move d
+    e.head = 0
+    e.anchor = 0
+    e.scroll = 0.0
+    e.composing = ""
+    e.picture = .None
+    e.picture_w = .None
+    e.dragging = false
+    e.goal_x = .None
+    e.staged = .None
+    e.edited_ms = 0
+    e.layout.update(e.doc, width)
+}
+
+pub fn Editor.relayout(mut e: Editor, width: f32) needs { Ruler } {
+    e.layout.update(e.doc, width)
+    e.scroll = std.num.clamp(e.scroll, 0.0, e.max_scroll())
+}
+
+pub fn Editor.max_scroll(e: Editor) -> f32 { std.num.max(e.layout.height + TOP + BOTTOM - e.view_h, 0.0) }
+pub fn Editor.scroll_by(mut e: Editor, dy: f32) { e.scroll = std.num.clamp(e.scroll + dy, 0.0, e.max_scroll()) }
+
+/// Scroll just enough to keep the caret comfortably on screen.
+pub fn Editor.reveal(mut e: Editor) needs { Ruler } {
+    let c = e.layout.caret(e.doc.text, e.head)
+    let top = c.y + TOP - 72.0
+    let bottom = c.y + TOP + c.h + 56.0
+    if top < e.scroll { e.scroll = top } else if bottom > e.scroll + e.view_h { e.scroll = bottom - e.view_h }
+    e.scroll = std.num.clamp(e.scroll, 0.0, e.max_scroll())
+}
+
+priv fn Editor.changed(mut e: Editor) needs { Ruler } {
+    e.layout.update(e.doc, e.layout.width)
+    e.finish_edit()
+}
+
+priv fn Editor.replaced(mut e: Editor, span: daisynotes.core.Span) needs { Ruler } {
+    e.layout.edited(e.doc, span)
+    e.finish_edit()
+}
+
+priv fn Editor.finish_edit(mut e: Editor) needs { Ruler } {
+    e.goal_x = .None
+    e.picture = .None
+    // A drag still in progress remembers offsets into the old text.
+    e.dragging = false
+    e.picture_w = .None
+    e.reveal()
+}
+
+// Moving.
+
+pub fn Editor.select(mut e: Editor, s: daisynotes.core.Span) needs { Ruler } {
+    let c = e.doc.clamp(s)
+    e.anchor = c.start
+    e.head = c.end
+    e.goal_x = .None
+    e.staged = .None
+    e.picture = .None
+    e.reveal()
+}
+
+pub fn Editor.go(mut e: Editor, at: u64, extend: bool) needs { Ruler } {
+    e.head = daisynotes.core.snap(e.doc.text, at)
+    if !extend { e.anchor = e.head }
+    e.goal_x = .None
+    e.staged = .None
+    e.picture = .None
+    e.reveal()
+}
+
+@derive(Copy, Eq, Show) pub enum Motion { Left, Right, WordLeft, WordRight, LineStart, LineEnd, Start, End, Up, Down, PageUp, PageDown }
+
+pub fn Editor.move_by(mut e: Editor, m: Motion, extend: bool) needs { Ruler } {
+    let s = e.selection()
+    let t = e.doc.text
+    match m {
+        .Left => e.go(if e.has_selection() && !extend { s.start } else { daisynotes.core.prev_grapheme(t, e.head) }, extend)
+        .Right => e.go(if e.has_selection() && !extend { s.end } else { daisynotes.core.next_grapheme(t, e.head) }, extend)
+        .WordLeft => e.go(daisynotes.core.prev_word(t, e.head), extend)
+        .WordRight => e.go(daisynotes.core.next_word(t, e.head), extend)
+        .LineStart => e.go(e.layout.line_span(e.head).start, extend)
+        .LineEnd => e.go(e.line_end(e.head), extend)
+        .Start => e.go(0, extend)
+        .End => e.go(t.len(), extend)
+        .Up => e.vertical(-1.0, extend)
+        .Down => e.vertical(1.0, extend)
+        .PageUp => e.vertical(-std.f32.floor(e.view_h * 0.8 / 26.0), extend)
+        .PageDown => e.vertical(std.f32.floor(e.view_h * 0.8 / 26.0), extend)
+    }
+}
+
+/// The end of a wrapped line is before its last space, so the caret stays on that line.
+priv fn Editor.line_end(e: Editor, at: u64) -> u64 {
+    let line = e.layout.line_span(at)
+    if line.end > line.start && line.end < e.doc.len() && e.doc.text.byte(line.end) != '\n' { daisynotes.core.prev_grapheme(e.doc.text, line.end) } else { line.end }
+}
+
+priv fn Editor.vertical(mut e: Editor, lines: f32, extend: bool) needs { Ruler } {
+    let c = e.layout.caret(e.doc.text, e.head)
+    let x = e.goal_x ?? c.x
+    let y = if lines < 0.0 { c.y + 2.0 + (lines + 1.0) * c.h - c.h * 0.5 } else { c.y + c.h * (lines + 0.5) }
+    // Past the first or last line, go to the very start or end, as macOS does.
+    let at = if y < 0.0 { 0 } else if y >= e.layout.height { e.doc.len() } else { e.layout.hit(e.doc.text, x, y) }
+    e.go(at, extend)
+    e.goal_x = .Some(x)
+}
+
+// Editing. Each returns nothing and leaves the caret where typing should go on.
+
+pub fn Editor.type_text(mut e: Editor, text: str, now_ms: u64) needs { Ruler } {
+    if text.is_empty() { return }
+    e.composing = ""
+    if e.edited_ms > 0 && now_ms > e.edited_ms + UNDO_PAUSE_MS { e.doc.break_undo() }
+    e.edited_ms = now_ms
+    let s = e.selection()
+    let style = e.staged ?? e.doc.style_for_insertion(if s.is_empty() { s.start } else { daisynotes.core.next_grapheme(e.doc.text, s.start) })
+    e.head = e.doc.replace_styled(s, text, style)
+    e.anchor = e.head
+    e.staged = .None
+    if text == " " { e.shorthand() }
+    e.replaced(s)
+}
+
+/// `- `, `1. `, `[] ` and `# ` at the start of a line turn it into what they mean.
+priv fn Editor.shorthand(mut e: Editor) {
+    let line = daisynotes.core.paragraph_at(e.doc.text, e.head)
+    let old = e.doc.block_at(line.start)
+    let typed = e.doc.text[line.start..e.head].clone()
+    let block: daisynotes.core.Block = match typed {
+        "- " | "* " if old is .None => daisynotes.core.Block { kind: .Bullet }
+        "[] " | "[ ] " => daisynotes.core.Block { kind: .Todo, indent: if old is .Some(b) { b.indent } else { 0 } }
+        "[x] " => daisynotes.core.Block { kind: .Todo, done: true, indent: if old is .Some(b) { b.indent } else { 0 } }
+        "# " if old is .None => daisynotes.core.Block { kind: .Heading }
+        "## " if old is .None => daisynotes.core.Block { kind: .Heading, indent: 1 }
+        "### " if old is .None => daisynotes.core.Block { kind: .Heading, indent: 2 }
+        _ => if old is .None && is_number(typed) { daisynotes.core.Block { kind: .Number } } else { return }
+    }
+    e.doc.break_undo()
+    e.doc.delete(daisynotes.core.Span { start: line.start, end: e.head })
+    e.doc.set_block_joined(line.start, .Some(block))
+    e.head = line.start
+    e.anchor = e.head
+}
+
+priv fn is_number(typed: str) -> bool {
+    if !typed.ends_with(". ") || typed.len() < 3 || typed.len() > 5 { return false }
+    for i in 0..typed.len() - 2 { if typed.byte(i) < '0' || typed.byte(i) > '9' { return false } }
+    true
+}
+
+pub fn Editor.newline(mut e: Editor, now_ms: u64) needs { Ruler } {
+    let s = e.selection()
+    let line = daisynotes.core.paragraph_at(e.doc.text, s.start)
+    let block = e.doc.block_at(line.start)
+    e.edited_ms = now_ms
+    e.doc.break_undo()
+    if block is .Some(b) && b.is_list() && s.is_empty() && line.is_empty() {
+        // Enter on an empty item steps out of the list.
+        e.doc.set_block(line.start, if b.indent > 0 { .Some(daisynotes.core.Block { indent: b.indent - 1, ..b }) } else { .None })
+        e.changed()
+        return
+    }
+    e.head = e.doc.replace(s, "\n")
+    e.anchor = e.head
+    if block is .Some(b) {
+        if b.is_list() {
+            e.doc.set_block_joined(line.start, .Some(b))
+            e.doc.set_block_joined(e.head, .Some(daisynotes.core.Block { done: b.done && s.start == line.start, ..b }))
+            if s.start == line.start && !line.is_empty() { e.doc.set_block_joined(line.start, .Some(daisynotes.core.Block { done: false, ..b })) }
+        }
+    }
+    e.doc.break_undo()
+    e.replaced(s)
+}
+
+@derive(Copy, Eq, Show) pub enum Erase { Back, Forward, WordBack, WordForward, LineStart, LineEnd }
+
+pub fn Editor.erase(mut e: Editor, what: Erase, now_ms: u64) needs { Ruler } {
+    if e.picture is .Some(at) {
+        e.doc.remove_image(at)
+        e.head = std.num.min(at, e.doc.len())
+        e.anchor = e.head
+        e.changed()
+        return
+    }
+    let t = e.doc.text
+    let at = e.head
+    let line = daisynotes.core.paragraph_at(t, at)
+    let cut: daisynotes.core.Span = if e.has_selection() { e.selection() } else {
+        match what {
+            .Back => {
+                if at == line.start && e.doc.block_at(line.start) is .Some(b) {
+                    // Backspace at the front of an item steps out before it joins lines.
+                    e.doc.set_block(line.start, if b.indent > 0 && b.is_list() { .Some(daisynotes.core.Block { indent: b.indent - 1, ..b }) } else { .None })
+                    e.changed()
+                    return
+                }
+                daisynotes.core.Span { start: daisynotes.core.prev_grapheme(t, at), end: at }
+            }
+            .Forward => daisynotes.core.Span { start: at, end: daisynotes.core.next_grapheme(t, at) }
+            // One press never crosses a line break: at a line's edge it takes just the break.
+            .WordBack => daisynotes.core.Span { start: if at == line.start { daisynotes.core.prev_grapheme(t, at) } else { std.num.max(daisynotes.core.prev_word(t, at), line.start) }, end: at }
+            .WordForward => daisynotes.core.Span { start: at, end: if at == line.end { daisynotes.core.next_grapheme(t, at) } else { std.num.min(daisynotes.core.next_word(t, at), line.end) } }
+            .LineStart => {
+                let row = e.layout.line_span(at).start
+                daisynotes.core.Span { start: if row < at { row } else { daisynotes.core.prev_grapheme(t, at) }, end: at }
+            }
+            .LineEnd => daisynotes.core.Span { start: at, end: if at == line.end { daisynotes.core.next_grapheme(t, at) } else { line.end } }
+        }
+    }
+    if cut.is_empty() { return }
+    if !(what is .Back) || (e.edited_ms > 0 && now_ms > e.edited_ms + UNDO_PAUSE_MS) { e.doc.break_undo() }
+    e.edited_ms = now_ms
+    e.doc.delete(cut)
+    e.head = cut.start
+    e.anchor = cut.start
+    e.staged = .None
+    e.replaced(cut)
+}
+
+/// Indent or outdent every list item the selection touches.
+pub fn Editor.indent(mut e: Editor, deeper: bool) needs { Ruler } {
+    let s = e.selection()
+    let at = daisynotes.core.paragraph_at(e.doc.text, s.start).start
+    let any = false
+    while true {
+        if e.doc.block_at(at) is .Some(b) && b.is_list() {
+            let to = if deeper { std.num.min(b.indent + 1, daisynotes.core.MAX_INDENT) } else if b.indent > 0 { b.indent - 1 } else { 0 }
+            e.doc.set_block(at, .Some(daisynotes.core.Block { indent: to, ..b }))
+            any = true
+        }
+        let end = daisynotes.core.paragraph_at(e.doc.text, at).end
+        if end >= s.end || end >= e.doc.len() { break }
+        at = end + 1
+    }
+    if any { e.changed() }
+}
+
+pub fn Editor.toggle(mut e: Editor, t: daisynotes.core.Toggle) needs { Ruler } {
+    if e.has_selection() {
+        e.doc.toggle(e.selection(), t)
+        e.layout.update(e.doc, e.layout.width)
+    } else {
+        e.staged = .Some((e.staged ?? e.doc.style_for_insertion(e.head)).flipped(t))
+    }
+}
+
+/// The style shown as active in the format bar.
+pub fn Editor.style_now(e: Editor) -> daisynotes.core.Style {
+    if e.staged is .Some(s) { return s }
+    if e.has_selection() { e.doc.style_at(e.selection().start) } else { e.doc.style_for_insertion(e.head) }
+}
+
+/// Make the selected lines `kind`, or plain if they all are already.
+pub fn Editor.set_kind(mut e: Editor, kind: daisynotes.core.BlockKind, level: u32) needs { Ruler } {
+    let s = e.selection()
+    let starts: Vec<u64> = []
+    let at = daisynotes.core.paragraph_at(e.doc.text, s.start).start
+    while true {
+        starts.push(at)
+        let end = daisynotes.core.paragraph_at(e.doc.text, at).end
+        if end >= s.end || end >= e.doc.len() { break }
+        at = end + 1
+    }
+    let heading = kind is .Heading
+    let all = starts.find_index { x => !(e.doc.block_at(x) is .Some(b) && b.kind == kind && (!heading || b.indent == level)) } is .None
+    for x in starts {
+        let indent = if heading { level } else if e.doc.block_at(x) is .Some(b) && b.is_list() { b.indent } else { 0 }
+        e.doc.set_block(x, if all { .None } else { .Some(daisynotes.core.Block { kind, indent }) })
+    }
+    e.changed()
+}
+
+/// Check or uncheck the box of the paragraph starting at `at`.
+pub fn Editor.check(mut e: Editor, at: u64) needs { Ruler } {
+    if e.doc.block_at(at) is .Some(b) && b.kind is .Todo {
+        e.doc.set_block(at, .Some(daisynotes.core.Block { done: !b.done, ..b }))
+        e.layout.update(e.doc, e.layout.width)
+    }
+}
+
+pub fn Editor.undo(mut e: Editor) needs { Ruler } {
+    let r = e.doc.undo()
+    e.restored(r)
+}
+pub fn Editor.redo(mut e: Editor) needs { Ruler } {
+    let r = e.doc.redo()
+    e.restored(r)
+}
+priv fn Editor.restored(mut e: Editor, r: daisynotes.core.Restored) needs { Ruler } {
+    match r {
+        .Nothing => return
+        .Keep => {
+            e.head = daisynotes.core.snap(e.doc.text, e.head)
+            e.anchor = daisynotes.core.snap(e.doc.text, e.anchor)
+        }
+        .Select(s) => {
+            let c = e.doc.clamp(s)
+            e.anchor = c.start
+            e.head = c.end
+        }
+    }
+    e.staged = .None
+    e.changed()
+}
+
+pub fn Editor.paste(mut e: Editor, f: daisynotes.core.Fragment) needs { Ruler } {
+    e.head = e.doc.paste(e.selection(), f)
+    e.anchor = e.head
+    e.changed()
+}
+
+/// Put a picture on its own line and the caret on the line after it, as one undo step.
+pub fn Editor.insert_picture(mut e: Editor, id: u64, w: u32, h: u32) needs { Ruler } {
+    let s = e.selection()
+    let line = daisynotes.core.paragraph_at(e.doc.text, s.start)
+    let alone = s.start == line.start && s.is_empty()
+    let at = if alone { 0 } else { 1 }
+    let _ = e.doc.paste(s, daisynotes.core.Fragment {
+        text: if alone { "\n" } else { "\n\n" }
+        marks: [daisynotes.core.Mark { at, block: daisynotes.core.Block { kind: .Image, id, w, h } }]
+    })
+    e.head = s.start + at + 1
+    e.anchor = e.head
+    e.changed()
+}
+
+pub fn Editor.set_voice(mut e: Editor, v: daisynotes.core.Voice) needs { Ruler } {
+    e.doc.set_voice(v)
+    e.layout.update(e.doc, e.layout.width)
+    e.reveal()
+}
+
+// The pointer. Points are in the column's own space: y 0 is the top of the first line.
+
+@derive(Copy, Eq, Show) pub enum Pressed { Text, Checkbox, Picture, Handle }
+
+pub fn Editor.press(mut e: Editor, x: f32, y: f32, clicks: u32, extend: bool) -> Pressed needs { Ruler } {
+    e.composing = ""
+    if !e.layout.paras.is_empty() && y >= 0.0 && y < e.layout.height {
+        let p = e.layout.paras[e.layout.para_at_y(y)]
+        let start = p.start
+        if p.image is .Some(_) && x <= p.image_w + 8.0 {
+            let grabbed = e.picture == .Some(start) && x >= p.image_w - 14.0
+            if grabbed { e.picture_w = .Some(p.image_w) }
+            e.picture = .Some(start)
+            e.head = start
+            e.anchor = start
+            return if grabbed { .Handle } else { .Picture }
+        }
+        if p.block is .Some(b) && b.kind is .Todo && x < p.inset && x > p.inset - GUTTER && y < p.y + p.line_h {
+            e.check(start)
+            return .Checkbox
+        }
+    }
+    e.picture = .None
+    e.goal_x = .None
+    e.staged = .None
+    let at = e.layout.hit(e.doc.text, x, y)
+    e.grain = match clicks { 0 | 1 => .Char, 2 => .Word, _ => .Line }
+    if extend && clicks <= 1 {
+        e.head = at
+        e.origin = daisynotes.core.Span.caret(e.anchor)
+    } else {
+        e.origin = e.unit(at)
+        e.anchor = e.origin.start
+        e.head = e.origin.end
+    }
+    e.dragging = true
+    e.doc.break_undo()
+    .Text
+}
+
+priv fn Editor.unit(e: Editor, at: u64) -> daisynotes.core.Span {
+    match e.grain {
+        .Char => daisynotes.core.Span.caret(at)
+        .Word => daisynotes.core.word_at(e.doc.text, at)
+        .Line => daisynotes.core.paragraph_at(e.doc.text, at)
+    }
+}
+
+pub fn Editor.drag(mut e: Editor, x: f32, y: f32) needs { Ruler } {
+    if e.picture_w is .Some(_) {
+        e.picture_w = .Some(std.num.clamp(x, 48.0, e.layout.width))
+        return
+    }
+    if !e.dragging { return }
+    let u = e.unit(e.layout.hit(e.doc.text, x, y))
+    if u.start < e.origin.start {
+        e.anchor = e.origin.end
+        e.head = u.start
+    } else {
+        e.anchor = e.origin.start
+        e.head = std.num.max(u.end, e.origin.end)
+    }
+}
+
+/// True when letting go changed the note: a picture was resized.
+pub fn Editor.release(mut e: Editor) -> bool needs { Ruler } {
+    e.dragging = false
+    let w = e.picture_w ?? return false
+    e.picture_w = .None
+    if e.picture is .Some(at) && e.doc.image_at(at) is .Some(b) {
+        e.doc.set_image(at, .Some(daisynotes.core.Block { width: std.f32.round(w).to_u32(), ..b }))
+        e.layout.update(e.doc, e.layout.width)
+        return true
+    }
+    false
+}

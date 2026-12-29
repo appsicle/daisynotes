@@ -2,26 +2,31 @@
 # Package Daisy Notes as a shippable macOS app: release build → DaisyNotes.app bundle
 # (Info.plist, icns) → ad-hoc codesign → notarization-shaped zip + DMG.
 #
-# Usage: scripts/package.sh [--skip-build]
+# Usage: scripts/package.sh [--skip-build] [--local]
+#   --local  an ad-hoc signed app only: no Developer ID, notarization or DMG
 # Output: dist/DaisyNotes.app, dist/DaisyNotes.dmg, dist/DaisyNotes.zip
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+VERSION=$(sed -n 's/^ *version: "\(.*\)"/\1/p' blood/package.blood)
+grep -q "VERSION: str = \"$VERSION\"" blood/src/app/state.blood || { echo "VERSION in state.blood isn't $VERSION" >&2; exit 1; }
+SKIP=0 LOCAL=0
+for a in "$@"; do case "$a" in --skip-build) SKIP=1 ;; --local) LOCAL=1 ;; esac; done
 DIST=dist
 APP="$DIST/DaisyNotes.app"
 
-if [[ "${1:-}" != "--skip-build" ]]; then
+if [[ $SKIP == 0 ]]; then
   echo "── building release binary ──"
-  cargo build --release
+  scripts/build.sh
 fi
 
 echo "── assembling bundle ──"
 rm -rf "$APP" "$DIST/DaisyNotes.dmg" "$DIST/DaisyNotes.zip"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-cp target/release/daisynotes "$APP/Contents/MacOS/DaisyNotes"
+cp dist/daisynotes "$APP/Contents/MacOS/DaisyNotes"
+cp -R blood/assets/fonts "$APP/Contents/Resources/fonts"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -36,7 +41,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key>         <string>DaisyNotes</string>
   <key>CFBundleIconFile</key>           <string>DaisyNotes</string>
   <key>CFBundlePackageType</key>        <string>APPL</string>
-  <key>LSMinimumSystemVersion</key>     <string>13.0</string>
+  <key>LSMinimumSystemVersion</key>     <string>15.0</string>
   <key>LSApplicationCategoryType</key>  <string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key>    <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key> <true/>
@@ -51,8 +56,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # Embed Sparkle.framework (the auto-updater) before signing, so it's sealed
-# inside the bundle. Resolved at run time via the @executable_path/../Frameworks
-# rpath the binary was linked with.
+# inside the bundle. The app loads it from Contents/Frameworks.
 echo "── embedding Sparkle.framework ──"
 mkdir -p "$APP/Contents/Frameworks"
 cp -R third_party/Sparkle/Sparkle.framework "$APP/Contents/Frameworks/"
@@ -67,6 +71,7 @@ rm -rf "$ICON_TMP"
 # required for notarization); fall back to ad-hoc for local builds.
 IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
   | grep -m1 -o '"Developer ID Application[^"]*"' | tr -d '"' || true)
+[[ $LOCAL == 1 ]] && IDENTITY=""
 if [[ -n "$IDENTITY" ]]; then
   # Sign inside-out (Apple requires it for nested code): Sparkle's sandboxed
   # XPC services first, keeping their own entitlements, then the helpers and
@@ -86,6 +91,7 @@ else
   codesign --force --deep --sign - "$APP"
 fi
 codesign --verify --strict --deep "$APP"
+if [[ $LOCAL == 1 ]]; then echo "built $APP"; exit 0; fi
 
 # Notarize + staple when credentials are stored. Prefer the daisynotes-notary
 # keychain profile; fall back to the legacy muse-notary profile from before the
