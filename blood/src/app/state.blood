@@ -20,7 +20,7 @@ pub fn Command.named(s: str) -> Option<Command> {
     .None
 }
 
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.2.2"
 
 @derive(Copy, Eq, Show) pub enum Panel { None, Open, Settings, Trash }
 
@@ -239,6 +239,9 @@ pub fn State.show(mut s: State, id: str) needs { daisynotes.store.Sql, daisynote
     s.caret_on = true
     s.web_opened()
     if !s.web.pins.is_empty() { s.web.saved = true }
+    else if s.web.visible && !s.focus_mode && s.locked.is_empty() && !s.ed.doc.text.is_empty() {
+        s.web.due = now_ms() + 850
+    }
     s.find = .None
     s.hits.clear()
     s.want_page_focus = true

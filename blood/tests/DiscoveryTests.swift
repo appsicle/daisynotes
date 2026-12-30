@@ -16,6 +16,12 @@ import FoundationModels
             print("Apple Intelligence unavailable")
             return
         }
+        let question = "what is there to do in miami"
+        let initial = try await searchPhrase(question, previous: "")
+        precondition(initial.localizedCaseInsensitiveContains("miami"))
+        let refined = try await searchPhrase(question + "\nrestaurants", previous: initial)
+        precondition(refined.localizedCaseInsensitiveContains("miami") && refined != initial)
+        print(initial, "->", refined)
         let start = "I have a pinhole camera made from a tea tin."
         let first = try await searchPhrase(start, previous: "")
         for (text, prior) in [
