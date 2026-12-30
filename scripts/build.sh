@@ -7,5 +7,8 @@ command -v blood >/dev/null || { echo "Install Blood first: https://blood-lang.o
 export BLOOD_TOOLCHAIN=0.0.26
 blood toolchain list | grep -q "$BLOOD_TOOLCHAIN" || blood toolchain install "$BLOOD_TOOLCHAIN"
 mkdir -p dist
+swiftc -O -parse-as-library -emit-library -target arm64-apple-macosx15.0 \
+  -Xlinker -install_name -Xlinker @rpath/Discovery.dylib \
+  blood/src/native/Discovery.swift -o dist/Discovery.dylib
 cd blood
 blood build daisynotes.main -o ../dist/daisynotes

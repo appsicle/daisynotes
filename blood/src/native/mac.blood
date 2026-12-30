@@ -2,6 +2,7 @@
 namespace daisynotes.native
 
 pub extern service Mac {
+    fn plan(kind: u32, passage: [u8], previous: [u8]) = "daisy_plan"
     fn search(kind: u32, query: [u8], keyed: u32) = "daisy_search"
     fn preview(kind: u32, url: [u8], image: [u8]) = "daisy_preview"
     fn exa_exists() -> u32 = "daisy_exa_exists"

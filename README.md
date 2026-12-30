@@ -13,11 +13,13 @@ Needs an Apple silicon Mac on macOS 15 or later.
 
 ## Discoveries
 
-Discoveries runs automatically while the sidebar is open. After a pause Daisy sends Exa a short search. It uses broad themes for recognized journal entries and up to six topic words for other passages or selections. The local filter can miss sensitive text. Close the sidebar before writing anything private. The app fetches preview images and sometimes page metadata from HTTPS source sites. Pinned links and excerpts stay in the local database.
+Discoveries runs automatically while the sidebar is open. After a pause Daisy looks back up to eight nonempty lines (2 KB) from the cursor, or uses the selected text alone. Apple’s on-device language model generates a short search on supported Macs with Apple Intelligence enabled. Other Macs use local language tagging to extract a few subject words. Only the resulting query goes to Exa. The local filter can miss sensitive text. Close the sidebar before writing anything private. The app fetches preview images and sometimes page metadata from HTTPS source sites. Pinned links and excerpts stay in the local database.
 
 Search uses Exa’s rate-limited hosted MCP server by default. If a local Exa key is already in macOS Keychain, the app uses direct search billed to that account.
 
 ## Develop
+
+Build with Xcode 26 or newer for the Foundation Models SDK. The app still targets macOS 15.
 
 ```sh
 scripts/build.sh             # dist/daisynotes

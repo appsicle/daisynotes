@@ -20,7 +20,7 @@ pub fn Command.named(s: str) -> Option<Command> {
     .None
 }
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 @derive(Copy, Eq, Show) pub enum Panel { None, Open, Settings, Trash }
 
@@ -292,7 +292,6 @@ priv fn State.edited(mut s: State, before: u64) needs { std.sys.Clock } {
         s.web.saved = false
         s.web.pending = ""
         s.web.due = now + 1_350
-        if s.web.busy { s.web.request += 8; s.web.busy = false; s.web.topic = "" }
     }
     s.caret_on = true
     if s.find is .Some(q) { s.search_note(q.clone()) }
@@ -332,6 +331,15 @@ priv fn State.inbox(mut s: State) needs { daisynotes.store.Sql, daisynotes.nativ
         if n > 0 { let _ = daisynotes.native.Mac.inbox_take(mut bytes) }
         let kind = (head & 0xffff_ffff).to_u32()
         if kind >= WEB_BASE {
+            // An edit can leave the topic unchanged. Check only when the
+            // response lands, keeping the typing path free of text scans.
+            if kind == s.web.request && s.web.busy && (s.focus_mode || s.web.saved || (s.web.due > 0 && s.context() != s.web.passage)) {
+                s.web.busy = false
+                s.web.planning = false
+                s.web.topic = ""
+                if status == 429 { s.web.next = now_ms() + 60_000 }
+                continue
+            }
             s.web.receive(kind, status, move bytes, now_ms(), s.calm)
         }
     }
@@ -340,6 +348,8 @@ priv fn State.inbox(mut s: State) needs { daisynotes.store.Sql, daisynotes.nativ
 // Messages.
 
 pub fn State.handle(mut s: State, move m: Msg) needs { daisynotes.store.Sql, daisynotes.page.Ruler, daisynotes.native.Mac, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let head_before = s.ed.head
+    let anchor_before = s.ed.anchor
     let was = s.ed.doc.version
     let opened = s.opened
     let now = now_ms()
@@ -365,7 +375,7 @@ pub fn State.handle(mut s: State, move m: Msg) needs { daisynotes.store.Sql, dai
         }
         .Up => {
             let _ = s.ed.release()
-            if s.ed.has_selection() && s.web.visible { s.web.pending = ""; s.web.due = now + 850 }
+            if s.web.visible && !s.web.saved && !s.focus_mode { s.web.pending = ""; s.web.due = now + 850 }
         }
         .Wheel(dy) => s.ed.scroll_by(dy)
         .ListWheel(dy) => {
@@ -444,6 +454,12 @@ pub fn State.handle(mut s: State, move m: Msg) needs { daisynotes.store.Sql, dai
         }
         .Inbox => s.inbox()
         .Quit => s.quit = s.flush() || s.quit_anyway(now)
+    }
+    // Moving the caret by keyboard also moves the discovery window.
+    if opened == s.opened && was == s.ed.doc.version && !s.ed.dragging && s.web.visible && !s.web.saved && !s.focus_mode &&
+        (head_before != s.ed.head || anchor_before != s.ed.anchor) {
+        s.web.pending = ""
+        s.web.due = now + 850
     }
     // Loading another document resets its version. Only edits after loading count.
     s.edited(if opened == s.opened { was } else { 0 })

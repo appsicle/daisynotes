@@ -39,6 +39,11 @@ jobs:
       - name: Test
         run: cd blood && blood test
 
+      - name: Test local discovery planner
+        run: |
+          swiftc -parse-as-library blood/src/native/Discovery.swift blood/tests/DiscoveryTests.swift -o "$RUNNER_TEMP/discovery-tests"
+          "$RUNNER_TEMP/discovery-tests"
+
       - name: DMG styling deps
         run: pipx install dmgbuild
 

@@ -3,6 +3,7 @@
 #import <ImageIO/ImageIO.h>
 #import <Security/Security.h>
 #import <netdb.h>
+#import <dlfcn.h>
 #import <arpa/inet.h>
 
 extern void daisy_deliver(uint32_t, uint32_t, const void *, size_t);
@@ -198,6 +199,26 @@ static NSArray *results(NSData *data, BOOL keyed, NSString *query, uint32_t *sta
     }
     return out;
 }
+// Load the Swift planner from the signed bundle or next to the development binary.
+typedef void (*Planner)(uint32_t, const char *, const char *, typeof(&daisy_deliver));
+void daisy_plan(uint32_t kind, const uint8_t *p, size_t n, const uint8_t *prev, size_t prevLen) {
+    NSString *text = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
+    NSString *last = [[NSString alloc] initWithBytes:prev length:prevLen encoding:NSUTF8StringEncoding];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        static Planner generate;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSBundle *bundle = NSBundle.mainBundle;
+            NSString *dir = [bundle.bundlePath.pathExtension isEqual:@"app"] ? bundle.privateFrameworksPath :
+                bundle.executablePath.stringByDeletingLastPathComponent;
+            void *handle = dlopen([dir stringByAppendingPathComponent:@"Discovery.dylib"].fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+            if (handle) generate = (Planner)dlsym(handle, "daisy_generate");
+        });
+        if (generate && text && last) generate(kind, text.UTF8String, last.UTF8String, daisy_deliver);
+        else daisy_deliver(kind, 503, NULL, 0);
+    });
+}
+
 void daisy_search(uint32_t kind, const uint8_t *p, size_t n, uint32_t keyed) {
     NSString *query=[[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
@@ -209,15 +230,10 @@ void daisy_search(uint32_t kind, const uint8_t *p, size_t n, uint32_t keyed) {
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         if(keyed) [req setValue:key forHTTPHeaderField:@"x-api-key"];
         else [req setValue:@"application/json, text/event-stream" forHTTPHeaderField:@"Accept"];
-        BOOL journal = [query hasPrefix:@"poems and personal essays on "];
-        NSString *objective = journal
-            ? @"Find moving first-person stories, literary essays and original poems. Prefer independent writers and literary magazines. Skip advice lists, dictionaries and academic papers."
-            : [query hasPrefix:@"photo essay "]
-            ? @"Find evocative photo essays and photographers’ portfolios. Skip stock photo catalogs, gear and tutorials."
-            : @"Find vivid illustrated sources and original writing on this topic. Skip dictionaries, grammar pages and stores.";
-        NSDictionary *payload=keyed ? @{@"query":query,@"numResults":journal ? @10 : @6,@"contents":@{@"highlights":@YES,@"extras":@{@"imageLinks":@4}}} :
+        NSString *objective = @"Find original, relevant sources addressing the intent of the search. Prefer firsthand accounts and useful illustrations.";
+        NSDictionary *payload=keyed ? @{@"query":query,@"numResults":@8,@"contents":@{@"highlights":@YES,@"extras":@{@"imageLinks":@4}}} :
             @{@"jsonrpc":@"2.0",@"id":@1,@"method":@"tools/call",@"params":@{@"name":@"web_search_exa",@"arguments":@{
-             @"query":query,@"objective":objective,@"numResults":journal ? @10 : @6}}};
+             @"query":query,@"objective":objective,@"numResults":@8}}};
         req.HTTPBody=[NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         fetch(req,2000000,^(NSInteger code,NSData *d){
             uint32_t status=(uint32_t)code;

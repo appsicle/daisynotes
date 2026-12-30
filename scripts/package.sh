@@ -59,6 +59,7 @@ PLIST
 # inside the bundle. The app loads it from Contents/Frameworks.
 echo "── embedding Sparkle.framework ──"
 mkdir -p "$APP/Contents/Frameworks"
+cp dist/Discovery.dylib "$APP/Contents/Frameworks/"
 cp -R third_party/Sparkle/Sparkle.framework "$APP/Contents/Frameworks/"
 
 echo "── rendering icon ──"
@@ -84,6 +85,7 @@ if [[ -n "$IDENTITY" ]]; then
   codesign -f -o runtime --timestamp -s "$IDENTITY" "$SPK/Autoupdate"
   codesign -f -o runtime --timestamp -s "$IDENTITY" "$SPK/Updater.app"
   codesign -f -o runtime --timestamp -s "$IDENTITY" "$APP/Contents/Frameworks/Sparkle.framework"
+  codesign -f -o runtime --timestamp -s "$IDENTITY" "$APP/Contents/Frameworks/Discovery.dylib"
   echo "── signing app ($IDENTITY) ──"
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
 else

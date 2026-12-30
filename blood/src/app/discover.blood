@@ -20,6 +20,8 @@ pub struct Discover {
     pub pulse: u64 = 0
     pub busy: bool = false
     pub topic: str = ""
+    pub passage: str = ""
+    pub planning: bool = false
     pub message: str = ""
     pub request: u32 = WEB_BASE
     pub batch: u32 = WEB_BASE
@@ -45,114 +47,52 @@ fn lower(text: str) -> str {
     out
 }
 
-const SKIP: str = " a an and are as at be been being but by can could did do does for from get had has have here how i if in into is it its just like make many more my need of on one or our really should so some than that the their them then there these they this those through to too was we were what when where which who why will with would you your about want think know find learn tell writing write wonder wondering also very still something things looking over under much most thats that's question ask asking asked answer guess maybe anyway honestly somehow yeah okay kinda idk dont don't even sure feels feel felt actually right now today yesterday tonight "
 const PRIVATE: str = " password passphrase confidential ssn secret account bank credit token private salary diagnosis address passport key phone email patient invoice login pin "
 
-fn topic(text: str) -> str {
-    if text.contains("@") || text.contains("://") || text.contains("_") || text.contains("=") { return "" }
-    let words: Vec<str> = []
-    let total_digits: u64 = 0
-    for token in std.text.split_whitespace(text) {
-        let w = lower(token.trim_matches(".,;:!?()[]{}<>‘’“”'\""))
-        if PRIVATE.contains(" $w ") || w.len() > 40 { return "" }
-        let digits: u64 = 0
+// Privacy boundaries apply before local inference and again before search.
+fn safe(text: str) -> bool {
+    if text.contains("@") || text.contains("://") || text.contains("_") || text.contains("=") { return false }
+    let digits: u64 = 0
+    for part in std.text.split_whitespace(text) {
+        let w = lower(part.trim_matches(".,;:!?()[]{}<>‘’“”'\""))
+        if w.len() > 40 || PRIVATE.contains(" $w ") { return false }
         for c in w.chars() { if c >= '0' && c <= '9' { digits += 1 } }
-        total_digits += digits
-        if total_digits > 4 || (digits > 0 && w.len() > 14) { return "" }
-        if w.len() < 2 || SKIP.contains(" $w ") || words.contains(w) { continue }
-        if w.contains("/") || w.contains(".") || w.contains("\\") { continue }
-        words.push(w.clone())
     }
-    if words.is_empty() || (words.len() == 1 && words[0].len() < 7) { return "" }
+    digits <= 4
+}
+
+fn window(text: str, caret: u64) -> str {
+    let end = caret
+    if end == 0 {
+        while end < text.len() && end < 260 && text.byte(end) != '\n' { end += 1 }
+        end = text.floor_char_boundary(end)
+    }
+    let start = if end > 2048 { end - 2048 } else { 0 }
+    if start > 0 {
+        while start < end && text.byte(start - 1) != '\n' && text.byte(start - 1) != ' ' { start += 1 }
+    }
+    let lines = text[start..end].clone().split("\n")
     let out = ""
-    let start = if words.len() > 6 { words.len() - 6 } else { 0 }
-    for i in start..words.len() {
-        if !out.is_empty() { out.push(" ") }
-        out.push(words[i])
-    }
-    if out.len() > 100 || out.len() < 7 { "" } else { out }
-}
-
-// Recognize a mood locally. Only the broad theme goes into a journal search.
-const REFLECTION: str = "poems and personal essays on "
-fn has_phrase(line: str, choices: str) -> bool {
-    for phrase in choices.split("|") { if line.contains(" $phrase ") { return true } }
-    false
-}
-
-fn thought(line: str) -> str {
-    let normalized = lower(line).replace("’", "'")
-    let words = " "
-    for part in std.text.split_whitespace(normalized) {
-        words.push(part.trim_matches(".,;:!?()[]{}<>‘’“”'\""))
-        words.push(" ")
-    }
-    let personal = has_phrase(words, "i|i'm|im|i've|ive|i'll|i'd|my|me|we|our|today|yesterday|tonight|feeling|felt")
-    if !personal { return "" }
-    if has_phrase(words, "how do i|how can i|how long|how far|how much|where can i") { return "" }
-    let theme = if has_phrase(words, "miss home|homesick|back home|moving away") { "missing home" }
-        else if has_phrase(words, "grieving|grief|passed away|died|lost my dad|lost my mom") { "grief and remembering someone" }
-        else if has_phrase(words, "breakup|broke up|heartbroken|heartbreak|getting over") { "heartbreak and starting over" }
-        else if has_phrase(words, "i miss|missing him|missing her|missing them|miss you") { "missing someone far away" }
-        else if has_phrase(words, "lonely|loneliness|alone|left out|isolated|belong") { "loneliness and belonging" }
-        else if has_phrase(words, "burnt out|burned out|burnout|overwhelmed|exhausted|drained") { "exhaustion and learning to rest" }
-        else if has_phrase(words, "anxious|anxiety|worried|scared|afraid|overthinking") { "living with uncertainty" }
-        else if has_phrase(words, "growing up|childhood|when i was little|nostalgic") { "childhood memories" }
-        else if has_phrase(words, "fell in love|falling in love|in love|my crush") { "falling in love" }
-        else if has_phrase(words, "new job|starting over|new chapter|moving to|new city") { "starting over in a new place" }
-        else if has_phrase(words, "grateful|thankful|happy|content|peaceful|good day|beautiful day") { "small joys of ordinary life" }
-        else if has_phrase(words, "feel behind|falling behind|good enough|not enough|comparing myself") { "growing at your own pace" }
-        else if has_phrase(words, "in life|out of life|with my life|my future|my purpose|lost direction|who am i|feel lost|feeling lost|feel stuck|unsure|what matters|what i really want|my calling") { "choosing a life of your own" }
-        else { "" }
-    if !theme.is_empty() { return "${REFLECTION}$theme" }
-    if has_phrase(words, "walked|sat|watched|saw|remember|morning|evening|today|yesterday|tonight") {
-        let scene = ""
-        for item in ["rain", "snow", "fog", "sunset", "sunrise", "ocean", "beach", "mountains", "forest", "park", "train", "cafe", "city", "garden", "night", "morning"] {
-            if words.contains(" $item ") { scene.push(" $item") }
-        }
-        if scene.contains(" rain") { return "photo essay rainy${scene.replace(" rain", "")} street scenes reflections" }
-        if !scene.is_empty() { return "photo essay$scene" }
-    }
-    ""
-}
-
-fn passage(text: str) -> str {
-    // A short follow-up often refers to the preceding line. Never join raw lines.
-    let lines = text.split("\n")
-    for offset in 0..std.num.min(lines.len(), 4) {
-        let line = lines[lines.len() - 1 - offset].trim()
+    let count: u64 = 0
+    for offset in 0..lines.len() {
+        let line = lines[lines.len() - offset - 1].trim()
         if line.is_empty() { continue }
-        let journal = thought(line)
-        if !journal.is_empty() { return journal }
-        let q = topic(line)
-        if !q.is_empty() { return q }
-        // Skip conversational filler, but never step past a private or incomplete line.
-        for part in std.text.split_whitespace(lower(line)) {
-            let clean = part.trim_matches(".,;:!?()[]{}<>‘’“”'\"")
-            if !SKIP.contains(" $clean ") && clean.len() > 1 { return "" }
-        }
+        if count == 8 || !safe(line) { break }
+        out = if out.is_empty() { line.clone() } else { "$line\n$out" }
+        count += 1
     }
-    ""
+    out
 }
 
-fn State.context(s: State) -> str {
+pub fn State.context(s: State) -> str {
     let t = s.ed.doc.text
     let sel = s.ed.selection()
     if !sel.is_empty() {
         if sel.end - sel.start > 240 { return "" }
-        return passage(t[sel.start..sel.end].clone())
+        let selected = t[sel.start..sel.end].clone().trim()
+        return if safe(selected) { selected } else { "" }
     }
-    let end = s.ed.head
-    if end == 0 {
-        while end < t.len() && end < 260 && t.byte(end) != '\n' { end += 1 }
-        end = t.floor_char_boundary(end)
-    }
-    while end > 0 && (t.byte(end - 1) == '\n' || t.byte(end - 1) == ' ') { end -= 1 }
-    let start = if end > 640 { end - 640 } else { 0 }
-    if start > 0 {
-        while start < end && t.byte(start - 1) != '\n' && t.byte(start - 1) != ' ' { start += 1 }
-    }
-    passage(t[start..end].clone())
+    window(t, s.ed.head)
 }
 
 fn short(text: str, max: u64) -> str {
@@ -174,38 +114,16 @@ fn sources(json: str) -> Vec<Source> {
         let host = url[8..url.len()].clone().split("/")[0].clone()
         if host.is_empty() || host.contains("@") || host.contains(":") || !host.contains(".") { continue }
         if host.starts_with("www.") { host = host[4..host.len()].clone() }
-        let body = daisynotes.core.node_str(n, "body")
+        let body = daisynotes.core.node_str(n, "body").trim()
+        let heading = title.split(" | ")[0].clone()
+        if !heading.is_empty() && (body == heading || body.starts_with("$heading ") || body.starts_with("$heading\n") || body.starts_with("${heading}:")) {
+            body = body[heading.len()..body.len()].clone().trim_matches(" :–—-\n")
+        }
         let image = daisynotes.core.node_str(n, "image")
-        out.push(Source { url, host, title: short(title.split(" | ")[0], 82), body: short(body, 188), image: if image.starts_with("https://") { image } else { "" } })
+        out.push(Source { url, host, title: short(heading, 82), body: short(body, 188), image: if image.starts_with("https://") { image } else { "" } })
         if out.len() == 24 { break }
     }
     out
-}
-
-// Filter live discoveries only. Saved links always remain available.
-fn useful(x: Source, query: str) -> bool {
-    let host = lower(x.host)
-    let title = lower(x.title)
-    if has_phrase(" $title ", "dictionary|thesaurus|example sentences|english translation") { return false }
-    for part in ["dictionary.", "thesaurus.", "tatoeba.", "ldoceonline.", "englishsight.", "wiktionary.", "merriam-webster.", "wordreference."] {
-        if host.contains(part) { return false }
-    }
-    if query.starts_with("photo essay ") {
-        for hint in ["tutorial", "gear", "review", "how to", "tips", "stock photo", "lens test"] {
-            if title.contains(hint) { return false }
-        }
-    }
-    if query.ends_with("missing someone far away") {
-        let preview = lower("${x.title} ${x.body}")
-        if has_phrase(" $preview ", "grief|died|death|bereavement|funeral|loss|mourning|passed away") { return false }
-    }
-    if query.starts_with(REFLECTION) {
-        for part in [".edu", "pubmed.", "springer.", "sciencedirect.", "litcharts.", "researchgate.", "jstor.", "quizlet."] {
-            if host.contains(part) { return false }
-        }
-        if title == "medium" || title.contains("systematic review") || title.contains("meta-analysis") || title.contains("poem analysis") { return false }
-    }
-    true
 }
 
 fn pins_json(items: [Source]) -> str {
@@ -232,6 +150,8 @@ fn Discover.clear_cards(mut d: Discover) {
 fn Discover.reset(mut d: Discover) {
     d.request += 8
     d.batch = d.request
+    d.passage = ""
+    d.planning = false
     d.clear_cards()
     d.topic = ""
     d.due = 0
@@ -246,21 +166,17 @@ fn State.web_opened(mut s: State) needs { daisynotes.store.Sql } {
 }
 
 fn Discover.accept(mut d: Discover, json: str, now: u64, calm: bool) needs { daisynotes.native.Mac } {
-    let journal = d.topic.starts_with(REFLECTION)
-    let all = sources(json).filter { x => useful(x, d.topic) }
+    let all = sources(json)
     d.clear_cards()
     d.batch = d.request
-    // Lead with an illustrated page, then favor different publishers.
+    // Respect relevance order, keeping one result per publisher.
     let domains: Vec<str> = []
-    for pass in 0..2u64 {
-        for x in all {
-            if d.cards.len() >= 4 { break }
-            if pass == 0 && (x.image.is_empty() || !d.cards.is_empty()) { continue }
-            let domain = if journal && x.host.ends_with(".substack.com") { "substack.com" } else { x.host.clone() }
-            if domains.contains(domain) { continue }
-            domains.push(domain)
-            d.cards.push(x.clone())
-        }
+    for x in all {
+        if d.cards.len() >= 4 { break }
+        let domain = x.host.clone()
+        if domains.contains(domain) { continue }
+        domains.push(domain)
+        d.cards.push(x.clone())
     }
     if d.cards.is_empty() { return }
     d.message = ""
@@ -272,6 +188,23 @@ fn Discover.accept(mut d: Discover, json: str, now: u64, calm: bool) needs { dai
     }
 }
 
+// Only the local planner receives prose. The network accepts its short output.
+fn Discover.plan(mut d: Discover, text: str, retry: bool, now: u64, calm: bool) needs { daisynotes.native.Mac } {
+    if !retry && text == d.passage && (d.busy || !d.topic.is_empty()) { return }
+    let related = !d.passage.is_empty() && text.starts_with(d.passage)
+    let previous = if related && !d.busy && !retry { d.topic.clone() } else { "" }
+    d.passage = text.clone()
+    d.pending = ""
+    d.planning = false
+    if d.busy || retry { d.topic = "" }
+    d.busy = false
+    if text.len() < 4 { d.search("", now, calm); return }
+    d.request += 8
+    d.busy = true
+    d.planning = true
+    daisynotes.native.Mac.plan(d.request, text, previous)
+}
+
 fn Discover.receive(mut d: Discover, kind: u32, status: u64, move bytes: Vec<u8>, now: u64, calm: bool) needs { daisynotes.native.Mac } {
     if !d.visible { return }
     if kind > d.batch && kind <= d.batch + 3 && bytes.len() == 536 * 260 * 4 {
@@ -280,6 +213,17 @@ fn Discover.receive(mut d: Discover, kind: u32, status: u64, move bytes: Vec<u8>
     }
     if kind != d.request || !d.busy { return }
     d.busy = false
+    if d.planning {
+        d.planning = false
+        let q = (move bytes).into_str_lossy().trim()
+        if status != 200 {
+            d.topic = ""
+            d.message = "Couldn’t prepare a search."
+            return
+        }
+        d.search(if q.len() <= 120 && safe(q) { q } else { "" }, now, calm)
+        return
+    }
     if status != 200 {
         // A missing or expired local credential should behave like a fresh install.
         if d.keyed && (status == 401 || status == 402 || status == 403) {
@@ -289,6 +233,7 @@ fn Discover.receive(mut d: Discover, kind: u32, status: u64, move bytes: Vec<u8>
             daisynotes.native.Mac.search(d.request, d.topic, 0)
             return
         }
+        d.topic = ""
         d.message = if status == 429 { "Search is busy. Try again in a minute." } else { "Couldn’t reach search." }
         if status == 429 { d.next = now + 60_000 }
         if status == 401 || status == 403 || status == 402 { d.next = now + 300_000 }
@@ -296,13 +241,6 @@ fn Discover.receive(mut d: Discover, kind: u32, status: u64, move bytes: Vec<u8>
     }
     let json = (move bytes).into_str_lossy()
     if d.history.len() >= 12 { d.history.clear() }
-    // If there is no usable source, try one narrower search within the same budget.
-    let terms = std.text.split_whitespace(d.topic)
-    if !d.topic.starts_with(REFLECTION) && sources(json).is_empty() && terms.len() >= 4 {
-        d.pending = "${terms[0]} ${terms[1]} ${terms[terms.len() - 1]}"
-        d.due = std.num.max(now + 1, d.next)
-        return
-    }
     d.history.push((d.topic.clone(), json.clone()))
     d.accept(json, now, calm)
 }
@@ -314,10 +252,10 @@ fn Discover.search(mut d: Discover, q: str, now: u64, calm: bool) needs { daisyn
     d.request += 8
     d.busy = false
     d.topic = q.clone()
-    d.message = ""
-    if q.is_empty() { d.clear_cards(); d.batch = d.request; return }
+    if q.is_empty() { d.message = ""; d.clear_cards(); d.batch = d.request; return }
     let hit = d.history.find_index { h => h.0 == q }
     if hit is .Some(i) {
+        d.message = ""
         let json = d.history[i].1.clone()
         d.accept(json, now, calm)
         return
@@ -329,6 +267,7 @@ fn Discover.search(mut d: Discover, q: str, now: u64, calm: bool) needs { daisyn
         d.due = if d.recent.len() >= 6 { d.recent[0] + 60_001 } else { d.next }
         return
     }
+    d.message = ""
     d.next = now + 5_000
     d.recent.push(now)
     d.pulse = 0
@@ -336,32 +275,21 @@ fn Discover.search(mut d: Discover, q: str, now: u64, calm: bool) needs { daisyn
     daisynotes.native.Mac.search(d.request, q, if d.keyed { 1 } else { 0 })
 }
 
-test "queries omit sensitive input and filler" {
-    assert topic("Why do monarch butterflies migrate to Mexico?") == "monarch butterflies migrate mexico"
-    assert topic("My password is very long") == ""
-    assert topic("email me at example@example.com") == ""
-    assert topic("phone 123456789") == ""
-    assert topic("and I think that") == ""
-    assert topic("call 415 555 0100") == ""
-    assert topic("alpha bravo charlie delta echo foxtrot golf hotel") == "charlie delta echo foxtrot golf hotel"
+test "local context follows the caret, skips blanks and stops at sensitive lines" {
+    let t = "first\n\nsecond\nthird"
+    assert window(t, 5) == "first"
+    assert window(t, t.len()) == "first\nsecond\nthird"
+    let full = "a\nb\nc\nd\ne\nf\ng\nh\ni"
+    assert window(full, full.len()) == "b\nc\nd\ne\nf\ng\nh\ni"
+    let hidden = "earlier\nmy password is private\nlater"
+    assert window(hidden, hidden.len()) == "later"
+    assert !safe("email me at example@example.com")
+    assert !safe("call 415 555 0100")
 }
 
-test "a journal thought survives a conversational follow-up" {
-    let q = passage("what do i want in life?\n\nthats the question to ask")
-    assert q == "${REFLECTION}choosing a life of your own"
-    assert passage("thats the question to ask") == ""
-    assert passage("I miss Sam") == "${REFLECTION}missing someone far away"
-    assert passage("I walked in the rain this morning") == "photo essay rainy morning street scenes reflections"
-    assert passage("I feel lonely\nmy password is secret") == ""
-    assert passage("I feel lonely\nWhy do monarch butterflies migrate to Mexico?") == "monarch butterflies migrate mexico"
-}
-
-test "a dictionary is not a journal discovery" {
-    let x = Source { url: "https://dictionary.cambridge.org/", host: "dictionary.cambridge.org", title: "To ask", image: "", body: "" }
-    assert !useful(x, REFLECTION)
-    assert !useful(x, "question")
-    assert !useful(Source { title: "Gear Theory", host: "example.org", ..x.clone() }, passage("I walked in the rain"))
-    assert !useful(Source { title: "Coping with loss", host: "example.org", ..x }, passage("I miss Sam"))
+test "a repeated heading is removed from the preview" {
+    let hits = sources("[{\"url\":\"https://example.org/\",\"title\":\"My story\",\"body\":\"My story — The first week.\"}]")
+    assert hits[0].body == "The first week."
 }
 
 test "sources are safe links and pins round trip" {
@@ -388,9 +316,14 @@ fn State.web_action(mut s: State, action: WebAction, now: u64) needs { daisynote
         .Search | .Retry => {
             s.web.due = 0
             if s.focus_mode || !s.locked.is_empty() || !s.ed.composing.is_empty() || !(s.panel is .None) { return }
-            if action is .Retry { s.web.topic = ""; s.web.saved = false }
-            let query = if s.web.pending.is_empty() || action is .Retry { s.context() } else { s.web.pending.clone() }
-            s.web.search(query, now, s.calm)
+            if action is .Retry { s.web.saved = false }
+            if !s.web.pending.is_empty() && !(action is .Retry) {
+                let q = s.web.pending.clone()
+                s.web.search(q, now, s.calm)
+            } else {
+                let text = s.context()
+                s.web.plan(text, action is .Retry, now, s.calm)
+            }
         }
         .Reveal => {
             s.web.shown = std.num.min(s.web.shown + 1, s.web.cards.len())
@@ -402,8 +335,10 @@ fn State.web_action(mut s: State, action: WebAction, now: u64) needs { daisynote
             let x = items[i].clone()
             if action is .Visit(_) { daisynotes.native.Mac.open_url(x.url); return }
             if action is .Related(_) {
-                let q = topic(x.title)
-                if !q.is_empty() {
+                let q = x.title.clone()
+                if !q.is_empty() && safe(q) {
+                    s.web.planning = false
+                    s.web.passage = ""
                     s.web.saved = false
                     s.web.search(q, now, s.calm)
                 }
